@@ -1,4 +1,4 @@
-import { DbClient } from '../db/types';
+import { QueryExecutor } from '../db/types';
 import { logger, redactSecrets } from './logger';
 
 export interface AuditEntry {
@@ -13,7 +13,7 @@ export interface AuditEntry {
   details?: string | Record<string, unknown>;
 }
 
-export function logAudit(db: DbClient, entry: AuditEntry): void {
+export function logAudit(db: QueryExecutor, entry: AuditEntry): void {
   try {
     let serializedDetails = '';
     if (typeof entry.details === 'string') {

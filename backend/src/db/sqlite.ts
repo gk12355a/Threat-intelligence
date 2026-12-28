@@ -24,6 +24,7 @@ function normalizeParams(params?: unknown[]): (string | number | bigint | Uint8A
 export class SqliteDbClient implements DbClient {
   public readonly driver = 'sqlite (postgres-compatible schema)';
   private readonly db: DatabaseSync;
+  private queryCount = 0;
 
   constructor(sqlitePath: string) {
     if (sqlitePath !== ':memory:') {
@@ -38,23 +39,34 @@ export class SqliteDbClient implements DbClient {
     this.db.exec('PRAGMA busy_timeout = 5000;');
   }
 
+  getQueryCount(): number {
+    return this.queryCount;
+  }
+
+  resetQueryCount(): void {
+    this.queryCount = 0;
+  }
+
   exec(sql: string): void {
     this.db.exec(sql);
   }
 
   get<T = Record<string, unknown>>(sql: string, params?: unknown[]): T | undefined {
+    this.queryCount += 1;
     const stmt = this.db.prepare(sql);
     const row = stmt.get(...normalizeParams(params));
     return row as T | undefined;
   }
 
   all<T = Record<string, unknown>>(sql: string, params?: unknown[]): T[] {
+    this.queryCount += 1;
     const stmt = this.db.prepare(sql);
     const rows = stmt.all(...normalizeParams(params));
     return rows as T[];
   }
 
   run(sql: string, params?: unknown[]): RunResult {
+    this.queryCount += 1;
     const stmt = this.db.prepare(sql);
     const result = stmt.run(...normalizeParams(params));
     return {

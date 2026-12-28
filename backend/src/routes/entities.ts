@@ -68,8 +68,13 @@ export function createEntitiesRouter(
       const total =
         db.get<{ cnt: number }>(`SELECT COUNT(*) AS cnt FROM entities e WHERE ${whereSql}`, args)?.cnt ?? 0;
       const rows = db.all<EntityRow>(
-        `SELECT e.*, (SELECT COUNT(*) FROM ioc_relations r WHERE r.entity_id = e.id) AS ioc_count
+        `SELECT e.*, COALESCE(rc.ioc_count, 0) AS ioc_count
          FROM entities e
+         LEFT JOIN (
+           SELECT entity_id, COUNT(*) AS ioc_count
+           FROM ioc_relations
+           GROUP BY entity_id
+         ) rc ON rc.entity_id = e.id
          WHERE ${whereSql}
          ORDER BY e.type ASC, e.name ASC
          LIMIT ? OFFSET ?`,
@@ -85,9 +90,16 @@ export function createEntitiesRouter(
     try {
       const id = parsePositiveInt(req.params.id, 0, 1, 1_000_000_000);
       const row = db.get<EntityRow>(
-        `SELECT e.*, (SELECT COUNT(*) FROM ioc_relations r WHERE r.entity_id = e.id) AS ioc_count
-         FROM entities e WHERE e.id = ?`,
-        [id]
+        `SELECT e.*, COALESCE(rc.ioc_count, 0) AS ioc_count
+         FROM entities e
+         LEFT JOIN (
+           SELECT entity_id, COUNT(*) AS ioc_count
+           FROM ioc_relations
+           WHERE entity_id = ?
+           GROUP BY entity_id
+         ) rc ON rc.entity_id = e.id
+         WHERE e.id = ?`,
+        [id, id]
       );
       if (!row) {
         throw new AppError(404, 'ENTITY_NOT_FOUND', `Không tìm thấy thực thể #${id}.`);
@@ -101,7 +113,7 @@ export function createEntitiesRouter(
       );
       res.status(200).json({
         ...toEntityDto(row),
-        linkedIocs: linkedRows.map((r) => iocService.toSummary(r)),
+        linkedIocs: iocService.toSummaries(linkedRows),
       });
     } catch (err) {
       next(err);
@@ -176,9 +188,16 @@ export function createEntitiesRouter(
         [body.type, name, description, aliases, now, id]
       );
       const row = db.get<EntityRow>(
-        `SELECT e.*, (SELECT COUNT(*) FROM ioc_relations r WHERE r.entity_id = e.id) AS ioc_count
-         FROM entities e WHERE e.id = ?`,
-        [id]
+        `SELECT e.*, COALESCE(rc.ioc_count, 0) AS ioc_count
+         FROM entities e
+         LEFT JOIN (
+           SELECT entity_id, COUNT(*) AS ioc_count
+           FROM ioc_relations
+           WHERE entity_id = ?
+           GROUP BY entity_id
+         ) rc ON rc.entity_id = e.id
+         WHERE e.id = ?`,
+        [id, id]
       )!;
       res.status(200).json(toEntityDto(row));
     } catch (err) {
