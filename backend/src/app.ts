@@ -1,7 +1,11 @@
 import express from 'express';
 import cors from 'cors';
 import { AppConfig } from './config/env';
-import { AppContainer, buildContainer } from './container';
+import {
+  AsyncAppContainer,
+  buildAsyncContainer,
+  buildContainer,
+} from './container';
 import { correlationMiddleware } from './middleware/correlation';
 import { globalErrorHandler, notFoundHandler } from './middleware/errorHandler';
 import { createIpRateLimitMiddleware } from './middleware/rateLimit';
@@ -54,13 +58,13 @@ const OPENAPI_SPEC = {
   },
 };
 
-export function createAppFromContainer(container: AppContainer) {
+export function createAppFromContainer(container: AsyncAppContainer) {
   const {
     config,
     db,
     cache,
     broker,
-    limiter,
+    rateLimiter,
     iocRepository,
     reportExportRegistry,
     ruleGeneratorRegistry,
@@ -78,11 +82,9 @@ export function createAppFromContainer(container: AppContainer) {
     app.set('trust proxy', 1);
   }
 
-  // Security headers & correlation ID
   app.use(securityHeadersMiddleware);
   app.use(correlationMiddleware);
 
-  // Strict CORS whitelist
   const allowedOriginSet = new Set(config.corsAllowedOrigins);
   app.use(
     cors({
@@ -107,21 +109,45 @@ export function createAppFromContainer(container: AppContainer) {
   app.use(express.json({ limit: '2mb' }));
   app.use(express.urlencoded({ extended: false, limit: '2mb' }));
 
-  // Global sliding-window IP rate limiter
-  app.use(createIpRateLimitMiddleware(limiter, config));
+  app.use(createIpRateLimitMiddleware(rateLimiter, config));
 
-  // Public Health & OpenAPI Spec
-  app.get('/api/health', (_req, res) => {
+  app.get('/api/health', async (_req, res) => {
+    const [dbPing, cachePing, brokerPing, rlPing] = await Promise.all([
+      db.ping(),
+      cache.ping(),
+      broker.ping ? broker.ping() : Promise.resolve({ ok: broker.status === 'UP', latencyMs: 0 }),
+      rateLimiter.ping(),
+    ]);
     const queueStatus = broker.getStatus();
     const mem = process.memoryUsage();
-    res.status(200).json({
-      status: 'UP',
+    const allOk = dbPing.ok && cachePing.ok && brokerPing.ok && rlPing.ok;
+
+    res.status(allOk ? 200 : 503).json({
+      status: allOk ? 'UP' : 'DEGRADED',
       service: 'SentinelCTI',
       timestamp: new Date().toISOString(),
       adapters: {
-        database: { driver: db.driver, status: 'UP' },
-        cache: { driver: cache.driver, status: cache.status },
-        broker: { driver: broker.driver, status: broker.status, dlqCount: queueStatus.dlqCount },
+        database: {
+          driver: db.driver,
+          status: dbPing.ok ? 'UP' : 'DOWN',
+          latencyMs: dbPing.latencyMs,
+        },
+        cache: {
+          driver: cache.driver,
+          status: cachePing.ok ? 'UP' : 'DOWN',
+          latencyMs: cachePing.latencyMs,
+        },
+        rateLimiter: {
+          driver: rateLimiter.driver,
+          status: rlPing.ok ? 'UP' : 'DOWN',
+          latencyMs: rlPing.latencyMs,
+        },
+        broker: {
+          driver: broker.driver,
+          status: brokerPing.ok ? 'UP' : 'DOWN',
+          latencyMs: brokerPing.latencyMs,
+          dlqCount: queueStatus.dlqCount,
+        },
       },
       memoryMb: Math.round((mem.rss / (1024 * 1024)) * 10) / 10,
       uptimeSec: Math.round(process.uptime()),
@@ -132,11 +158,10 @@ export function createAppFromContainer(container: AppContainer) {
     res.status(200).json(OPENAPI_SPEC);
   });
 
-  // Mount REST API routes
   app.use('/api', createAuthRouter(db, config, requireAuth));
   app.use(
     '/api',
-    createIocsRouter(db, iocService, requireAuth, limiter, config, ruleGeneratorRegistry)
+    createIocsRouter(db, iocService, requireAuth, rateLimiter, config, ruleGeneratorRegistry)
   );
   app.use('/api', createEntitiesRouter(db, iocService, requireAuth));
   app.use('/api', createBulkJobsRouter(bulkService, requireAuth));
@@ -145,7 +170,6 @@ export function createAppFromContainer(container: AppContainer) {
   app.use('/api', createDashboardRouter(db, iocService, reportExportRegistry, requireAuth));
   app.use('/api', createAdminRouter(adminService, db, broker, feedService, requireAuth));
 
-  // 404 & Global Exception Handler (no stack leaks)
   app.use(notFoundHandler);
   app.use(globalErrorHandler);
 
@@ -155,7 +179,7 @@ export function createAppFromContainer(container: AppContainer) {
     db,
     cache,
     broker,
-    limiter,
+    rateLimiter,
     iocRepository,
     reportExportRegistry,
     ruleGeneratorRegistry,
@@ -167,6 +191,45 @@ export function createAppFromContainer(container: AppContainer) {
   };
 }
 
+/**
+ * Full async app factory used by server.ts for both SQLite/Memory and PostgreSQL/Redis/RabbitMQ.
+ */
+export async function createAsyncApp(configOverrides: Partial<AppConfig> = {}) {
+  const container = await buildAsyncContainer(configOverrides);
+  return createAppFromContainer(container);
+}
+
+/**
+ * Sync SQLite app factory preserving 100% backward compatibility with existing test suites.
+ */
 export function createApp(configOverrides: Partial<AppConfig> = {}) {
-  return createAppFromContainer(buildContainer(configOverrides));
+  const c = buildContainer(configOverrides);
+  const mounted = createAppFromContainer({
+    config: c.config,
+    db: c.asyncDb,
+    cache: c.asyncCache,
+    broker: c.broker,
+    rateLimiter: c.asyncRateLimiter,
+    iocRepository: c.asyncIocRepository,
+    reportExportRegistry: c.reportExportRegistry,
+    ruleGeneratorRegistry: c.ruleGeneratorRegistry,
+    iocService: c.iocService,
+    bulkService: c.bulkService,
+    feedService: c.feedService,
+    watchlistService: c.watchlistService,
+    adminService: c.adminService,
+    requireAuth: c.requireAuth,
+  });
+
+  return {
+    ...mounted,
+    db: c.db,
+    asyncDb: c.asyncDb,
+    cache: c.cache,
+    asyncCache: c.asyncCache,
+    limiter: c.limiter,
+    asyncRateLimiter: c.asyncRateLimiter,
+    iocRepository: c.iocRepository,
+    asyncIocRepository: c.asyncIocRepository,
+  };
 }

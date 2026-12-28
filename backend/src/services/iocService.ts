@@ -1,8 +1,9 @@
+import { AsyncCacheAdapter } from '../adapters/cache/redisCacheAdapter';
+import { safeParseJson } from '../adapters/db/types';
 import { AppConfig } from '../config/env';
-import { CacheAdapter } from '../adapters/cache';
+import { AsyncIocRepository } from '../repositories/asyncIocRepository';
 import {
   IocQueryParams,
-  IocRepository,
   IocRow,
   MitreDto,
   RelationDto,
@@ -44,52 +45,44 @@ export interface IocDetailDto extends IocSummaryDto {
   isWatched: boolean;
 }
 
-function safeParseJson<T>(raw: string, fallback: T): T {
-  try {
-    return JSON.parse(raw) as T;
-  } catch {
-    return fallback;
-  }
-}
-
 export class IocService {
   constructor(
-    private readonly repo: IocRepository,
-    private readonly cache: CacheAdapter,
+    private readonly repo: AsyncIocRepository,
+    private readonly cache: AsyncCacheAdapter,
     private readonly config: AppConfig
   ) {}
 
-  getSources(): SourceConfigRow[] {
+  async getSources(): Promise<SourceConfigRow[]> {
     return this.repo.getSources();
   }
 
-  getTags(iocId: number): TagDto[] {
+  async getTags(iocId: number): Promise<TagDto[]> {
     return this.repo.getTags(iocId);
   }
 
-  getMitre(iocId: number): MitreDto[] {
+  async getMitre(iocId: number): Promise<MitreDto[]> {
     return this.repo.getMitre(iocId);
   }
 
-  getRelations(iocId: number): RelationDto[] {
+  async getRelations(iocId: number): Promise<RelationDto[]> {
     return this.repo.getRelations(iocId);
   }
 
-  loadTagsByIocIds(ids: number[]): Map<number, TagDto[]> {
+  async loadTagsByIocIds(ids: number[]): Promise<Map<number, TagDto[]>> {
     return this.repo.loadTagsByIocIds(ids);
   }
 
-  loadMitreByIocIds(ids: number[]): Map<number, MitreDto[]> {
+  async loadMitreByIocIds(ids: number[]): Promise<Map<number, MitreDto[]>> {
     return this.repo.loadMitreByIocIds(ids);
   }
 
-  loadRelationsByIocIds(ids: number[]): Map<number, RelationDto[]> {
+  async loadRelationsByIocIds(ids: number[]): Promise<Map<number, RelationDto[]>> {
     return this.repo.loadRelationsByIocIds(ids);
   }
 
   private mapSummaryRow(row: IocRow, tags: TagDto[]): IocSummaryDto {
     return {
-      id: row.id,
+      id: Number(row.id),
       value: row.value,
       defangedValue: row.defanged_value,
       type: row.type,
@@ -109,29 +102,29 @@ export class IocService {
     };
   }
 
-  toSummary(row: IocRow): IocSummaryDto {
-    return this.mapSummaryRow(row, this.repo.getTags(row.id));
+  async toSummary(row: IocRow): Promise<IocSummaryDto> {
+    return this.mapSummaryRow(row, await this.repo.getTags(Number(row.id)));
   }
 
-  toSummaries(rows: IocRow[]): IocSummaryDto[] {
+  async toSummaries(rows: IocRow[]): Promise<IocSummaryDto[]> {
     if (rows.length === 0) return [];
-    const tagsMap = this.repo.loadTagsByIocIds(rows.map((r) => r.id));
-    return rows.map((row) => this.mapSummaryRow(row, tagsMap.get(row.id) ?? []));
+    const tagsMap = await this.repo.loadTagsByIocIds(rows.map((r) => Number(r.id)));
+    return rows.map((row) => this.mapSummaryRow(row, tagsMap.get(Number(row.id)) ?? []));
   }
 
-  getById(iocId: number, userId?: number, cacheHit = false): IocDetailDto {
-    const row = this.repo.findById(iocId);
+  async getById(iocId: number, userId?: number, cacheHit = false): Promise<IocDetailDto> {
+    const row = await this.repo.findById(iocId);
     if (!row) {
       throw new AppError(404, 'IOC_NOT_FOUND', `Không tìm thấy IOC #${iocId}.`);
     }
-    const isWatched = userId ? this.repo.isWatched(userId, iocId) : false;
+    const isWatched = userId ? await this.repo.isWatched(userId, iocId) : false;
     return {
-      ...this.toSummary(row),
+      ...(await this.toSummary(row)),
       cacheHit,
       sourceResults: safeParseJson<SourceResult[]>(row.source_results_json, []),
       scoreBreakdown: safeParseJson<ScoreBreakdownItem[]>(row.score_breakdown_json, []),
-      mitreTechniques: this.repo.getMitre(row.id),
-      relations: this.repo.getRelations(row.id),
+      mitreTechniques: await this.repo.getMitre(row.id),
+      relations: await this.repo.getRelations(row.id),
       isWatched,
     };
   }
@@ -148,9 +141,9 @@ export class IocService {
     let iocId: number | null = null;
 
     if (!refresh) {
-      const cached = this.cache.get<{ iocId: number }>(cacheKey);
+      const cached = await this.cache.get<{ iocId: number }>(cacheKey);
       if (cached) {
-        const exists = this.repo.findById(cached.iocId);
+        const exists = await this.repo.findById(cached.iocId);
         if (exists) {
           cacheHit = true;
           iocId = exists.id;
@@ -159,7 +152,7 @@ export class IocService {
     }
 
     if (!cacheHit) {
-      const sources = this.repo.getSources();
+      const sources = await this.repo.getSources();
       const weights: Record<string, number> = {};
       let minTtl = 3600;
       let anyLive = false;
@@ -178,10 +171,10 @@ export class IocService {
       const sourceResultsJson = JSON.stringify(sourceResults);
       const scoreBreakdownJson = JSON.stringify(scored.scoreBreakdown);
 
-      const existing = this.repo.findByValueAndType(norm.normalized, norm.type);
+      const existing = await this.repo.findByValueAndType(norm.normalized, norm.type);
 
       if (existing) {
-        this.repo.update(existing.id, {
+        await this.repo.update(existing.id, {
           defangedValue: norm.defanged,
           riskScore: scored.riskScore,
           verdict: scored.verdict,
@@ -198,7 +191,7 @@ export class IocService {
         iocId = existing.id;
 
         if (existing.risk_score !== scored.riskScore || existing.verdict !== scored.verdict) {
-          this.repo.insertScoreSnapshot({
+          await this.repo.insertScoreSnapshot({
             iocId,
             riskScore: scored.riskScore,
             verdict: scored.verdict,
@@ -208,7 +201,7 @@ export class IocService {
           });
         }
       } else {
-        iocId = this.repo.create({
+        iocId = await this.repo.create({
           value: norm.normalized,
           defangedValue: norm.defanged,
           type: norm.type,
@@ -225,7 +218,7 @@ export class IocService {
           now,
         });
 
-        this.repo.insertScoreSnapshot({
+        await this.repo.insertScoreSnapshot({
           iocId,
           riskScore: scored.riskScore,
           verdict: scored.verdict,
@@ -235,15 +228,14 @@ export class IocService {
         });
       }
 
-      // Only cache when we got healthy responses (avoid caching total outages for long)
       const cacheTtl = scored.hasAnyVerdict ? Math.max(60, minTtl) : 120;
-      this.cache.set(cacheKey, { iocId }, cacheTtl);
+      await this.cache.set(cacheKey, { iocId }, cacheTtl);
     }
 
-    const detail = this.getById(iocId!, options.userId, cacheHit);
+    const detail = await this.getById(iocId!, options.userId, cacheHit);
 
     if (options.recordHistory !== false && options.userId) {
-      this.repo.recordLookupHistory({
+      await this.repo.recordLookupHistory({
         userId: options.userId,
         iocId: detail.id,
         queryValue: norm.raw,
@@ -255,7 +247,6 @@ export class IocService {
       });
     }
 
-    // Mark cached flag on returned source results when serving from cache
     if (cacheHit) {
       detail.sourceResults = detail.sourceResults.map((s) => ({ ...s, cached: true }));
     }
@@ -263,14 +254,14 @@ export class IocService {
     return detail;
   }
 
-  list(params: IocQueryParams) {
-    const { rows, total } = this.repo.list(params);
-    return buildPageResponse(this.toSummaries(rows), params.page, params.size, total);
+  async list(params: IocQueryParams) {
+    const { rows, total } = await this.repo.list(params);
+    return buildPageResponse(await this.toSummaries(rows), params.page, params.size, total);
   }
 
-  getScoreHistory(iocId: number) {
-    this.ensureExists(iocId);
-    const rows = this.repo.getScoreHistory(iocId);
+  async getScoreHistory(iocId: number) {
+    await this.ensureExists(iocId);
+    const rows = await this.repo.getScoreHistory(iocId);
     return rows.map((r) => ({
       id: r.id,
       riskScore: r.risk_score === null ? null : Number(r.risk_score),
@@ -281,50 +272,50 @@ export class IocService {
     }));
   }
 
-  addTag(iocId: number, rawName: string): TagDto[] {
-    this.ensureExists(iocId);
+  async addTag(iocId: number, rawName: string): Promise<TagDto[]> {
+    await this.ensureExists(iocId);
     const name = sanitizeTagName(rawName);
     if (!name) {
       throw new AppError(400, 'INVALID_TAG', 'Tên tag không hợp lệ.');
     }
-    const tag = this.repo.ensureTag(name);
+    const tag = await this.repo.ensureTag(name);
     if (tag) {
-      this.repo.attachTag(iocId, tag.id);
+      await this.repo.attachTag(iocId, tag.id);
     }
     return this.repo.getTags(iocId);
   }
 
-  removeTag(iocId: number, tagId: number): TagDto[] {
-    this.ensureExists(iocId);
-    this.repo.detachTag(iocId, tagId);
+  async removeTag(iocId: number, tagId: number): Promise<TagDto[]> {
+    await this.ensureExists(iocId);
+    await this.repo.detachTag(iocId, tagId);
     return this.repo.getTags(iocId);
   }
 
-  addMitre(iocId: number, techniqueId: string): MitreDto[] {
-    this.ensureExists(iocId);
+  async addMitre(iocId: number, techniqueId: string): Promise<MitreDto[]> {
+    await this.ensureExists(iocId);
     const tid = (techniqueId || '').trim().toUpperCase();
-    if (!this.repo.mitreExists(tid)) {
+    if (!(await this.repo.mitreExists(tid))) {
       throw new AppError(404, 'MITRE_NOT_FOUND', `Không tìm thấy kỹ thuật MITRE ATT&CK "${tid}".`);
     }
-    this.repo.attachMitre(iocId, tid);
+    await this.repo.attachMitre(iocId, tid);
     return this.repo.getMitre(iocId);
   }
 
-  removeMitre(iocId: number, techniqueId: string): MitreDto[] {
-    this.ensureExists(iocId);
-    this.repo.detachMitre(iocId, techniqueId.trim().toUpperCase());
+  async removeMitre(iocId: number, techniqueId: string): Promise<MitreDto[]> {
+    await this.ensureExists(iocId);
+    await this.repo.detachMitre(iocId, techniqueId.trim().toUpperCase());
     return this.repo.getMitre(iocId);
   }
 
-  addRelation(
+  async addRelation(
     iocId: number,
     entityId: number,
     relationType: string,
     confidence = 'MEDIUM',
     source = 'Analyst'
-  ): RelationDto[] {
-    this.ensureExists(iocId);
-    if (!this.repo.entityExists(entityId)) {
+  ): Promise<RelationDto[]> {
+    await this.ensureExists(iocId);
+    if (!(await this.repo.entityExists(entityId))) {
       throw new AppError(404, 'ENTITY_NOT_FOUND', `Không tìm thấy thực thể #${entityId}.`);
     }
     const cleanType = (relationType || 'associated_with').trim().toLowerCase().slice(0, 40);
@@ -332,7 +323,7 @@ export class IocService {
       ? confidence.toUpperCase()
       : 'MEDIUM';
     const cleanSource = (source || 'Analyst').trim().slice(0, 60);
-    this.repo.attachRelation(
+    await this.repo.attachRelation(
       iocId,
       entityId,
       cleanType,
@@ -343,14 +334,14 @@ export class IocService {
     return this.repo.getRelations(iocId);
   }
 
-  removeRelation(iocId: number, relId: number): RelationDto[] {
-    this.ensureExists(iocId);
-    this.repo.detachRelation(iocId, relId);
+  async removeRelation(iocId: number, relId: number): Promise<RelationDto[]> {
+    await this.ensureExists(iocId);
+    await this.repo.detachRelation(iocId, relId);
     return this.repo.getRelations(iocId);
   }
 
-  buildGraph(iocId: number, rawDepth: unknown, rawMaxNodes: unknown) {
-    const root = this.repo.findById(iocId);
+  async buildGraph(iocId: number, rawDepth: unknown, rawMaxNodes: unknown) {
+    const root = await this.repo.findById(iocId);
     if (!root) {
       throw new AppError(404, 'IOC_NOT_FOUND', `Không tìm thấy IOC #${iocId}.`);
     }
@@ -416,10 +407,10 @@ export class IocService {
       iocId: root.id,
     });
 
-    const rels = this.repo.getRelations(root.id);
+    const rels = await this.repo.getRelations(root.id);
     const peerMap =
       appliedDepth > 1 && rels.length > 0
-        ? this.repo.loadPeerIocsByEntityIds(
+        ? await this.repo.loadPeerIocsByEntityIds(
             rels.map((r) => r.entityId),
             root.id,
             12
@@ -461,7 +452,7 @@ export class IocService {
       }
     }
 
-    const mitres = this.repo.getMitre(root.id);
+    const mitres = await this.repo.getMitre(root.id);
     for (const m of mitres) {
       const mNodeId = `mitre:${m.id}`;
       if (!addNode({ id: mNodeId, label: `${m.id} ${m.name}`, type: 'MITRE', mitreId: m.id })) {
@@ -479,8 +470,8 @@ export class IocService {
     };
   }
 
-  ensureExists(iocId: number): IocRow {
-    const row = this.repo.findById(iocId);
+  async ensureExists(iocId: number): Promise<IocRow> {
+    const row = await this.repo.findById(iocId);
     if (!row) {
       throw new AppError(404, 'IOC_NOT_FOUND', `Không tìm thấy IOC #${iocId}.`);
     }

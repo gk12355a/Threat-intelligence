@@ -1,8 +1,8 @@
 import { Router, RequestHandler } from 'express';
 import { z } from 'zod';
-import { DbClient } from '../db/types';
+import { AsyncDbClient, toIsoString, toIsoStringOrNull } from '../adapters/db/types';
 import { requireRole } from '../middleware/auth';
-import { logAudit } from '../security/audit';
+import { logAuditAsync } from '../security/audit';
 import { sanitizePlainText } from '../security/sanitizer';
 import { IocRow, IocService } from '../services/iocService';
 import {
@@ -41,12 +41,12 @@ interface CaseRow {
   description: string;
   priority: 'LOW' | 'MEDIUM' | 'HIGH' | 'CRITICAL';
   status: 'OPEN' | 'INVESTIGATING' | 'CLOSED';
-  is_deleted: number;
-  closed_at: string | null;
-  created_at: string;
-  updated_at: string;
-  ioc_count?: number;
-  note_count?: number;
+  is_deleted: number | boolean;
+  closed_at: string | Date | null;
+  created_at: string | Date;
+  updated_at: string | Date;
+  ioc_count?: number | string;
+  note_count?: number | string;
 }
 
 interface CaseNoteRow {
@@ -56,43 +56,43 @@ interface CaseNoteRow {
   author_username: string;
   author_display_name: string;
   content: string;
-  created_at: string;
-  updated_at: string;
+  created_at: string | Date;
+  updated_at: string | Date;
 }
 
 function toCaseDto(r: CaseRow) {
   return {
-    id: r.id,
-    ownerId: r.owner_id,
+    id: Number(r.id),
+    ownerId: Number(r.owner_id),
     ownerUsername: r.owner_username ?? '',
     ownerDisplayName: r.owner_display_name ?? '',
     title: r.title,
     description: r.description,
     priority: r.priority,
     status: r.status,
-    closedAt: r.closed_at,
-    iocCount: r.ioc_count ?? 0,
-    noteCount: r.note_count ?? 0,
-    createdAt: r.created_at,
-    updatedAt: r.updated_at,
+    closedAt: toIsoStringOrNull(r.closed_at),
+    iocCount: Number(r.ioc_count ?? 0),
+    noteCount: Number(r.note_count ?? 0),
+    createdAt: toIsoString(r.created_at),
+    updatedAt: toIsoString(r.updated_at),
   };
 }
 
 function toNoteDto(n: CaseNoteRow) {
   return {
-    id: n.id,
-    caseId: n.case_id,
-    authorId: n.author_id,
+    id: Number(n.id),
+    caseId: Number(n.case_id),
+    authorId: Number(n.author_id),
     authorUsername: n.author_username,
     authorDisplayName: n.author_display_name,
     content: n.content,
-    createdAt: n.created_at,
-    updatedAt: n.updated_at,
+    createdAt: toIsoString(n.created_at),
+    updatedAt: toIsoString(n.updated_at),
   };
 }
 
 export function createCasesRouter(
-  db: DbClient,
+  db: AsyncDbClient,
   iocService: IocService,
   requireAuth: RequestHandler,
   ruleRegistry: RuleGeneratorRegistry = defaultRuleGeneratorRegistry
@@ -100,8 +100,8 @@ export function createCasesRouter(
   const router = Router();
   const guard = [requireAuth, requireRole('ANALYST', 'ADMIN')];
 
-  const getCaseOrThrow = (caseId: number): CaseRow => {
-    const row = db.get<CaseRow>(
+  const getCaseOrThrow = async (caseId: number): Promise<CaseRow> => {
+    const row = await db.get<CaseRow>(
       `SELECT c.*, u.username AS owner_username, u.display_name AS owner_display_name,
               COALESCE(ci.ioc_count, 0) AS ioc_count,
               COALESCE(cn.note_count, 0) AS note_count
@@ -119,7 +119,7 @@ export function createCasesRouter(
          WHERE case_id = ?
          GROUP BY case_id
        ) cn ON cn.case_id = c.id
-       WHERE c.id = ? AND c.is_deleted = 0`,
+       WHERE c.id = ? AND c.is_deleted = FALSE`,
       [caseId, caseId, caseId]
     );
     if (!row) {
@@ -129,7 +129,7 @@ export function createCasesRouter(
   };
 
   const assertCaseOwnerOrAdmin = (caseRow: CaseRow, userId: number, role: string) => {
-    if (caseRow.owner_id !== userId && role !== 'ADMIN') {
+    if (Number(caseRow.owner_id) !== userId && role !== 'ADMIN') {
       throw new AppError(
         403,
         'FORBIDDEN',
@@ -138,11 +138,11 @@ export function createCasesRouter(
     }
   };
 
-  router.get('/cases', ...guard, (req, res, next) => {
+  router.get('/cases', ...guard, async (req, res, next) => {
     try {
       const page = parsePositiveInt(req.query.page, 1, 1, 10000);
       const size = parsePositiveInt(req.query.size, 20, 1, 100);
-      const where: string[] = ['c.is_deleted = 0'];
+      const where: string[] = ['c.is_deleted = FALSE'];
       const args: unknown[] = [];
 
       const status = typeof req.query.status === 'string' ? req.query.status.toUpperCase() : '';
@@ -162,8 +162,12 @@ export function createCasesRouter(
       }
 
       const whereSql = where.join(' AND ');
-      const total = db.get<{ cnt: number }>(`SELECT COUNT(*) AS cnt FROM cases c WHERE ${whereSql}`, args)?.cnt ?? 0;
-      const rows = db.all<CaseRow>(
+      const countRow = await db.get<{ cnt: number | string }>(
+        `SELECT COUNT(*) AS cnt FROM cases c WHERE ${whereSql}`,
+        args
+      );
+      const total = Number(countRow?.cnt ?? 0);
+      const rows = await db.all<CaseRow>(
         `SELECT c.*, u.username AS owner_username, u.display_name AS owner_display_name,
                 COALESCE(ci.ioc_count, 0) AS ioc_count,
                 COALESCE(cn.note_count, 0) AS note_count
@@ -190,13 +194,13 @@ export function createCasesRouter(
     }
   });
 
-  router.post('/cases', ...guard, (req, res, next) => {
+  router.post('/cases', ...guard, async (req, res, next) => {
     try {
       const body = createCaseSchema.parse(req.body);
       const now = new Date().toISOString();
-      const inserted = db.run(
+      const inserted = await db.run(
         `INSERT INTO cases (owner_id, title, description, priority, status, is_deleted, created_at, updated_at)
-         VALUES (?, ?, ?, ?, 'OPEN', 0, ?, ?)`,
+         VALUES (?, ?, ?, ?, 'OPEN', FALSE, ?, ?)`,
         [
           req.user!.id,
           sanitizePlainText(body.title, 200),
@@ -206,13 +210,13 @@ export function createCasesRouter(
           now,
         ]
       );
-      const created = getCaseOrThrow(inserted.lastInsertRowid);
-      logAudit(db, {
+      const created = await getCaseOrThrow(inserted.lastInsertRowid);
+      await logAuditAsync(db, {
         actorId: req.user!.id,
         actorUsername: req.user!.username,
         action: 'CASE_CREATE',
         targetType: 'CASE',
-        targetId: created.id,
+        targetId: Number(created.id),
         status: 'SUCCESS',
         ipAddress: req.ip,
         correlationId: req.correlationId,
@@ -223,18 +227,18 @@ export function createCasesRouter(
     }
   });
 
-  router.get('/cases/:id', ...guard, (req, res, next) => {
+  router.get('/cases/:id', ...guard, async (req, res, next) => {
     try {
       const id = parsePositiveInt(req.params.id, 0, 1, 1_000_000_000);
-      const row = getCaseOrThrow(id);
-      const iocRows = db.all<IocRow>(
+      const row = await getCaseOrThrow(id);
+      const iocRows = await db.all<IocRow>(
         `SELECT i.* FROM iocs i
          INNER JOIN case_iocs ci ON ci.ioc_id = i.id
          WHERE ci.case_id = ?
          ORDER BY ci.added_at DESC`,
         [id]
       );
-      const noteRows = db.all<CaseNoteRow>(
+      const noteRows = await db.all<CaseNoteRow>(
         `SELECT n.*, u.username AS author_username, u.display_name AS author_display_name
          FROM case_notes n
          INNER JOIN users u ON u.id = n.author_id
@@ -244,7 +248,7 @@ export function createCasesRouter(
       );
       res.status(200).json({
         ...toCaseDto(row),
-        iocs: iocService.toSummaries(iocRows),
+        iocs: await iocService.toSummaries(iocRows),
         notes: noteRows.map(toNoteDto),
       });
     } catch (err) {
@@ -252,10 +256,10 @@ export function createCasesRouter(
     }
   });
 
-  router.put('/cases/:id', ...guard, (req, res, next) => {
+  router.put('/cases/:id', ...guard, async (req, res, next) => {
     try {
       const id = parsePositiveInt(req.params.id, 0, 1, 1_000_000_000);
-      const existing = getCaseOrThrow(id);
+      const existing = await getCaseOrThrow(id);
       assertCaseOwnerOrAdmin(existing, req.user!.id, req.user!.role);
 
       const body = updateCaseSchema.parse(req.body);
@@ -265,15 +269,15 @@ export function createCasesRouter(
       const priority = body.priority ?? existing.priority;
       const status = body.status ?? existing.status;
       const now = new Date().toISOString();
-      const closedAt = status === 'CLOSED' ? existing.closed_at ?? now : null;
+      const closedAt = status === 'CLOSED' ? toIsoStringOrNull(existing.closed_at) ?? now : null;
 
-      db.run(
+      await db.run(
         `UPDATE cases SET title = ?, description = ?, priority = ?, status = ?, closed_at = ?, updated_at = ?
          WHERE id = ?`,
         [title, description, priority, status, closedAt, now, id]
       );
-      const updated = getCaseOrThrow(id);
-      logAudit(db, {
+      const updated = await getCaseOrThrow(id);
+      await logAuditAsync(db, {
         actorId: req.user!.id,
         actorUsername: req.user!.username,
         action: 'CASE_UPDATE',
@@ -290,19 +294,19 @@ export function createCasesRouter(
     }
   });
 
-  router.delete('/cases/:id', ...guard, (req, res, next) => {
+  router.delete('/cases/:id', ...guard, async (req, res, next) => {
     try {
       const id = parsePositiveInt(req.params.id, 0, 1, 1_000_000_000);
-      const existing = getCaseOrThrow(id);
+      const existing = await getCaseOrThrow(id);
       assertCaseOwnerOrAdmin(existing, req.user!.id, req.user!.role);
 
       const now = new Date().toISOString();
-      db.run('UPDATE cases SET is_deleted = 1, deleted_at = ?, updated_at = ? WHERE id = ?', [
+      await db.run('UPDATE cases SET is_deleted = TRUE, deleted_at = ?, updated_at = ? WHERE id = ?', [
         now,
         now,
         id,
       ]);
-      logAudit(db, {
+      await logAuditAsync(db, {
         actorId: req.user!.id,
         actorUsername: req.user!.username,
         action: 'CASE_DELETE',
@@ -318,132 +322,144 @@ export function createCasesRouter(
     }
   });
 
-  router.post('/cases/:id/iocs', ...guard, (req, res, next) => {
+  router.post('/cases/:id/iocs', ...guard, async (req, res, next) => {
     try {
       const id = parsePositiveInt(req.params.id, 0, 1, 1_000_000_000);
-      const existing = getCaseOrThrow(id);
+      const existing = await getCaseOrThrow(id);
       assertCaseOwnerOrAdmin(existing, req.user!.id, req.user!.role);
       const body = addIocSchema.parse(req.body);
-      iocService.ensureExists(body.iocId);
+      await iocService.ensureExists(body.iocId);
       const now = new Date().toISOString();
-      db.run('INSERT OR IGNORE INTO case_iocs (case_id, ioc_id, added_at) VALUES (?, ?, ?)', [
+      await db.run('INSERT OR IGNORE INTO case_iocs (case_id, ioc_id, added_at) VALUES (?, ?, ?)', [
         id,
         body.iocId,
         now,
       ]);
-      db.run('UPDATE cases SET updated_at = ? WHERE id = ?', [now, id]);
+      await db.run('UPDATE cases SET updated_at = ? WHERE id = ?', [now, id]);
       res.status(201).json({ ok: true });
     } catch (err) {
       next(err);
     }
   });
 
-  router.delete('/cases/:id/iocs/:iocId', ...guard, (req, res, next) => {
+  router.delete('/cases/:id/iocs/:iocId', ...guard, async (req, res, next) => {
     try {
       const id = parsePositiveInt(req.params.id, 0, 1, 1_000_000_000);
       const iocId = parsePositiveInt(req.params.iocId, 0, 1, 1_000_000_000);
-      const existing = getCaseOrThrow(id);
+      const existing = await getCaseOrThrow(id);
       assertCaseOwnerOrAdmin(existing, req.user!.id, req.user!.role);
-      db.run('DELETE FROM case_iocs WHERE case_id = ? AND ioc_id = ?', [id, iocId]);
+      await db.run('DELETE FROM case_iocs WHERE case_id = ? AND ioc_id = ?', [id, iocId]);
       res.status(200).json({ ok: true });
     } catch (err) {
       next(err);
     }
   });
 
-  router.post('/cases/:id/notes', ...guard, (req, res, next) => {
+  router.post('/cases/:id/notes', ...guard, async (req, res, next) => {
     try {
       const id = parsePositiveInt(req.params.id, 0, 1, 1_000_000_000);
-      getCaseOrThrow(id);
+      await getCaseOrThrow(id);
       const body = noteSchema.parse(req.body);
       const content = sanitizePlainText(body.content, 4000);
       if (!content) {
         throw new AppError(400, 'INVALID_NOTE', 'Nội dung ghi chú không hợp lệ.');
       }
       const now = new Date().toISOString();
-      const inserted = db.run(
+      const inserted = await db.run(
         'INSERT INTO case_notes (case_id, author_id, content, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
         [id, req.user!.id, content, now, now]
       );
-      db.run('UPDATE cases SET updated_at = ? WHERE id = ?', [now, id]);
-      const note = db.get<CaseNoteRow>(
+      await db.run('UPDATE cases SET updated_at = ? WHERE id = ?', [now, id]);
+      const note = (await db.get<CaseNoteRow>(
         `SELECT n.*, u.username AS author_username, u.display_name AS author_display_name
          FROM case_notes n INNER JOIN users u ON u.id = n.author_id
          WHERE n.id = ?`,
         [inserted.lastInsertRowid]
-      )!;
+      ))!;
       res.status(201).json(toNoteDto(note));
     } catch (err) {
       next(err);
     }
   });
 
-  router.put('/cases/:id/notes/:noteId', ...guard, (req, res, next) => {
+  router.put('/cases/:id/notes/:noteId', ...guard, async (req, res, next) => {
     try {
       const id = parsePositiveInt(req.params.id, 0, 1, 1_000_000_000);
       const noteId = parsePositiveInt(req.params.noteId, 0, 1, 1_000_000_000);
-      const caseRow = getCaseOrThrow(id);
-      const existing = db.get<{ id: number; author_id: number }>(
+      const caseRow = await getCaseOrThrow(id);
+      const existing = await db.get<{ id: number; author_id: number }>(
         'SELECT id, author_id FROM case_notes WHERE id = ? AND case_id = ?',
         [noteId, id]
       );
       if (!existing) {
         throw new AppError(404, 'NOTE_NOT_FOUND', 'Không tìm thấy ghi chú.');
       }
-      if (existing.author_id !== req.user!.id && caseRow.owner_id !== req.user!.id && req.user!.role !== 'ADMIN') {
+      if (
+        Number(existing.author_id) !== req.user!.id &&
+        Number(caseRow.owner_id) !== req.user!.id &&
+        req.user!.role !== 'ADMIN'
+      ) {
         throw new AppError(403, 'FORBIDDEN', 'Bạn không có quyền sửa ghi chú này.');
       }
       const body = noteSchema.parse(req.body);
       const content = sanitizePlainText(body.content, 4000);
       const now = new Date().toISOString();
-      db.run('UPDATE case_notes SET content = ?, updated_at = ? WHERE id = ?', [content, now, noteId]);
-      const note = db.get<CaseNoteRow>(
+      await db.run('UPDATE case_notes SET content = ?, updated_at = ? WHERE id = ?', [
+        content,
+        now,
+        noteId,
+      ]);
+      const note = (await db.get<CaseNoteRow>(
         `SELECT n.*, u.username AS author_username, u.display_name AS author_display_name
          FROM case_notes n INNER JOIN users u ON u.id = n.author_id
          WHERE n.id = ?`,
         [noteId]
-      )!;
+      ))!;
       res.status(200).json(toNoteDto(note));
     } catch (err) {
       next(err);
     }
   });
 
-  router.delete('/cases/:id/notes/:noteId', ...guard, (req, res, next) => {
+  router.delete('/cases/:id/notes/:noteId', ...guard, async (req, res, next) => {
     try {
       const id = parsePositiveInt(req.params.id, 0, 1, 1_000_000_000);
       const noteId = parsePositiveInt(req.params.noteId, 0, 1, 1_000_000_000);
-      const caseRow = getCaseOrThrow(id);
-      const existing = db.get<{ id: number; author_id: number }>(
+      const caseRow = await getCaseOrThrow(id);
+      const existing = await db.get<{ id: number; author_id: number }>(
         'SELECT id, author_id FROM case_notes WHERE id = ? AND case_id = ?',
         [noteId, id]
       );
       if (!existing) {
         throw new AppError(404, 'NOTE_NOT_FOUND', 'Không tìm thấy ghi chú.');
       }
-      if (existing.author_id !== req.user!.id && caseRow.owner_id !== req.user!.id && req.user!.role !== 'ADMIN') {
+      if (
+        Number(existing.author_id) !== req.user!.id &&
+        Number(caseRow.owner_id) !== req.user!.id &&
+        req.user!.role !== 'ADMIN'
+      ) {
         throw new AppError(403, 'FORBIDDEN', 'Bạn không có quyền xóa ghi chú này.');
       }
-      db.run('DELETE FROM case_notes WHERE id = ?', [noteId]);
+      await db.run('DELETE FROM case_notes WHERE id = ?', [noteId]);
       res.status(200).json({ ok: true });
     } catch (err) {
       next(err);
     }
   });
 
-  router.get('/cases/:id/rules', ...guard, (req, res, next) => {
+  router.get('/cases/:id/rules', ...guard, async (req, res, next) => {
     try {
       const id = parsePositiveInt(req.params.id, 0, 1, 1_000_000_000);
-      const caseRow = getCaseOrThrow(id);
+      const caseRow = await getCaseOrThrow(id);
       const fmt = String(req.query.type ?? 'sigma').toLowerCase();
       ruleRegistry.get(fmt);
-      const iocRows = db.all<IocRow>(
+      const iocRows = await db.all<IocRow>(
         `SELECT i.* FROM iocs i
          INNER JOIN case_iocs ci ON ci.ioc_id = i.id
          WHERE ci.case_id = ?`,
         [id]
       );
-      const mitreRows = db.all<{ technique_id: string }>(
+      const mitreRows = await db.all<{ technique_id: string }>(
         `SELECT DISTINCT im.technique_id
          FROM ioc_mitre im
          INNER JOIN case_iocs ci ON ci.ioc_id = im.ioc_id
@@ -458,7 +474,8 @@ export function createCasesRouter(
           defangedValue: r.defanged_value,
           type: r.type,
           verdict: r.verdict,
-          riskScore: r.risk_score,
+          riskScore:
+            r.risk_score === null || r.risk_score === undefined ? null : Number(r.risk_score),
         })),
         mitreRows.map((m) => m.technique_id)
       );

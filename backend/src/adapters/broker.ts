@@ -1,5 +1,7 @@
 import crypto from 'node:crypto';
 import { logger } from '../security/logger';
+import { RabbitMqBrokerAdapter } from './broker/rabbitMqBrokerAdapter';
+import { HealthPingResult } from './db/types';
 
 export interface BrokerMessage<T = unknown> {
   id: string;
@@ -35,6 +37,9 @@ export type MessageHandler<T = unknown> = (payload: T, message: BrokerMessage<T>
 export interface MessageBroker {
   readonly driver: string;
   readonly status: string;
+  connect?(): Promise<void>;
+  ping?(): Promise<HealthPingResult>;
+  close?(): Promise<void>;
   registerHandler<T>(queue: string, handler: MessageHandler<T>): void;
   enqueue<T>(
     queue: string,
@@ -251,24 +256,81 @@ export class InMemoryAsyncBroker implements MessageBroker {
       await Promise.allSettled(Array.from(this.activeTasks));
     }
   }
+
+  async connect(): Promise<void> {
+    // No-op for in-memory broker
+  }
+
+  async ping(): Promise<HealthPingResult> {
+    return { ok: true, latencyMs: 0, detail: this.driver };
+  }
+
+  async close(): Promise<void> {
+    await this.drain(2000);
+  }
 }
 
-export function createBrokerAdapter(options: {
+export interface BrokerFactoryOptions {
   driver: 'memory' | 'rabbitmq' | 'kafka';
   rabbitmqUrl?: string;
+  rabbitmqExchange?: string;
+  rabbitmqDlx?: string;
+  rabbitmqDlq?: string;
+  rabbitmqRetryTtlMs?: number;
   kafkaBrokers?: string;
-}): MessageBroker {
-  if (options.driver === 'rabbitmq' && options.rabbitmqUrl) {
-    logger.warn('RabbitMQ broker configured; using InMemoryAsyncBroker fallback (rabbitmq-ready adapter)', {
-      configuredDriver: 'rabbitmq',
-    });
-    return new InMemoryAsyncBroker({ driverLabel: 'memory-fallback (rabbitmq-ready)' });
+}
+
+export type BrokerDriverCreator = (options: BrokerFactoryOptions) => MessageBroker;
+
+export class BrokerDriverRegistry {
+  private readonly creators = new Map<string, BrokerDriverCreator>();
+
+  register(driver: string, creator: BrokerDriverCreator): this {
+    this.creators.set(driver.trim().toLowerCase(), creator);
+    return this;
   }
-  if (options.driver === 'kafka' && options.kafkaBrokers) {
-    logger.warn('Kafka broker configured; using InMemoryAsyncBroker fallback (kafka-ready adapter)', {
-      configuredDriver: 'kafka',
-    });
-    return new InMemoryAsyncBroker({ driverLabel: 'memory-fallback (kafka-ready)' });
+
+  create(options: BrokerFactoryOptions): MessageBroker {
+    const key = options.driver.trim().toLowerCase();
+    const creator = this.creators.get(key);
+    if (!creator) {
+      throw new Error(
+        `Unsupported BROKER_DRIVER "${options.driver}". Supported: ${Array.from(this.creators.keys()).join(', ')}`
+      );
+    }
+    return creator(options);
   }
-  return new InMemoryAsyncBroker({ driverLabel: 'memory-async-dlq' });
+}
+
+export function createDefaultBrokerDriverRegistry(): BrokerDriverRegistry {
+  return new BrokerDriverRegistry()
+    .register('memory', () => new InMemoryAsyncBroker({ driverLabel: 'memory-async-dlq' }))
+    .register('rabbitmq', (options) => {
+      if (!options.rabbitmqUrl) {
+        throw new Error('BROKER_DRIVER=rabbitmq yêu cầu RABBITMQ_URL.');
+      }
+      return new RabbitMqBrokerAdapter({
+        rabbitmqUrl: options.rabbitmqUrl,
+        exchange: options.rabbitmqExchange,
+        dlx: options.rabbitmqDlx,
+        dlq: options.rabbitmqDlq,
+        retryTtlMs: options.rabbitmqRetryTtlMs,
+      });
+    })
+    .register('kafka', (options) => {
+      logger.warn(
+        'Kafka adapter is documented as future extension; using InMemoryAsyncBroker fallback',
+        { configuredDriver: 'kafka', kafkaBrokers: options.kafkaBrokers ? '[configured]' : '' }
+      );
+      return new InMemoryAsyncBroker({ driverLabel: 'memory-fallback (kafka-future)' });
+    });
+}
+
+const defaultBrokerRegistry = createDefaultBrokerDriverRegistry();
+
+export function createBrokerAdapter(
+  options: BrokerFactoryOptions,
+  registry: BrokerDriverRegistry = defaultBrokerRegistry
+): MessageBroker {
+  return registry.create(options);
 }

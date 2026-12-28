@@ -1,9 +1,9 @@
 import crypto from 'node:crypto';
 import bcrypt from 'bcryptjs';
+import { AsyncQueryExecutor, toBool, toIsoString } from '../adapters/db/types';
 import { AppConfig } from '../config/env';
-import { QueryExecutor } from '../db/types';
 import { DbUserRow, toPublicUser, UserRole } from '../middleware/auth';
-import { logAudit } from '../security/audit';
+import { logAuditAsync } from '../security/audit';
 import { assertSafeWebhookUrl } from '../security/privateIpGuard';
 import { sanitizePlainText } from '../security/sanitizer';
 import { AppError, buildPageResponse } from '../utils/errors';
@@ -61,45 +61,45 @@ export interface AlertConfigInput {
 
 interface AlertConfigRow {
   id: number;
-  webhook_enabled: number;
+  webhook_enabled: number | boolean;
   webhook_url: string;
   webhook_secret: string;
-  telegram_enabled: number;
+  telegram_enabled: number | boolean;
   telegram_bot_token: string;
   telegram_chat_id: string;
-  updated_at: string;
+  updated_at: string | Date;
 }
 
 function toAlertConfigDto(row: AlertConfigRow) {
   return {
-    webhookEnabled: row.webhook_enabled === 1,
+    webhookEnabled: toBool(row.webhook_enabled),
     webhookUrl: row.webhook_url,
     hasWebhookSecret: Boolean(row.webhook_secret),
-    telegramEnabled: row.telegram_enabled === 1,
+    telegramEnabled: toBool(row.telegram_enabled),
     hasTelegramToken: Boolean(row.telegram_bot_token),
     telegramChatId: row.telegram_chat_id,
-    updatedAt: row.updated_at,
+    updatedAt: toIsoString(row.updated_at),
   };
 }
 
 export class AdminService {
   constructor(
-    private readonly db: QueryExecutor,
+    private readonly db: AsyncQueryExecutor,
     private readonly config: AppConfig
   ) {}
 
-  private countActiveAdmins(): number {
-    return (
-      this.db.get<{ cnt: number }>(
-        "SELECT COUNT(*) AS cnt FROM users WHERE role = 'ADMIN' AND is_active = 1 AND is_deleted = 0"
-      )?.cnt ?? 0
+  private async countActiveAdmins(): Promise<number> {
+    const row = await this.db.get<{ cnt: number | string }>(
+      "SELECT COUNT(*) AS cnt FROM users WHERE role = 'ADMIN' AND is_active = TRUE AND is_deleted = FALSE"
     );
+    return Number(row?.cnt ?? 0);
   }
 
-  private getActiveUserOrThrow(id: number): DbUserRow {
-    const target = this.db.get<DbUserRow>('SELECT * FROM users WHERE id = ? AND is_deleted = 0', [
-      id,
-    ]);
+  private async getActiveUserOrThrow(id: number): Promise<DbUserRow> {
+    const target = await this.db.get<DbUserRow>(
+      'SELECT * FROM users WHERE id = ? AND is_deleted = FALSE',
+      [id]
+    );
     if (!target) {
       throw new AppError(404, 'USER_NOT_FOUND', 'Không tìm thấy người dùng.');
     }
@@ -110,39 +110,39 @@ export class AdminService {
     return {
       id: s.id,
       displayName: s.display_name,
-      enabled: s.enabled === 1,
+      enabled: toBool(s.enabled),
       mode: s.mode,
-      timeoutMs: s.timeout_ms,
-      cacheTtlSec: s.cache_ttl_sec,
+      timeoutMs: Number(s.timeout_ms),
+      cacheTtlSec: Number(s.cache_ttl_sec),
       weight: Number(s.weight),
       envKeyName: s.env_key_name,
       hasApiKey: Boolean((this.config.providerKeys[s.env_key_name] ?? '').trim()),
-      updatedAt: s.updated_at,
+      updatedAt: toIsoString(s.updated_at),
     };
   }
 
-  private getOrInitAlertConfig(): AlertConfigRow {
-    let row = this.db.get<AlertConfigRow>('SELECT * FROM alert_config WHERE id = 1');
+  private async getOrInitAlertConfig(): Promise<AlertConfigRow> {
+    let row = await this.db.get<AlertConfigRow>('SELECT * FROM alert_config WHERE id = 1');
     if (!row) {
       const now = new Date().toISOString();
-      this.db.run(
-        `INSERT INTO alert_config (id, webhook_enabled, webhook_url, webhook_secret, telegram_enabled, telegram_bot_token, telegram_chat_id, updated_at)
-         VALUES (1, 0, '', '', 0, '', '', ?)`,
+      await this.db.run(
+        `INSERT OR IGNORE INTO alert_config (id, webhook_enabled, webhook_url, webhook_secret, telegram_enabled, telegram_bot_token, telegram_chat_id, updated_at)
+         VALUES (1, FALSE, '', '', FALSE, '', '', ?)`,
         [now]
       );
-      row = this.db.get<AlertConfigRow>('SELECT * FROM alert_config WHERE id = 1')!;
+      row = (await this.db.get<AlertConfigRow>('SELECT * FROM alert_config WHERE id = 1'))!;
     }
     return row;
   }
 
-  private audit(
+  private async audit(
     actor: AdminActor,
     action: string,
     targetType: string,
     targetId: string | number,
     details?: Record<string, unknown>
-  ): void {
-    logAudit(this.db, {
+  ): Promise<void> {
+    await logAuditAsync(this.db, {
       actorId: actor.id,
       actorUsername: actor.username,
       action,
@@ -155,8 +155,8 @@ export class AdminService {
     });
   }
 
-  listUsers(query: ListUsersQuery) {
-    const where: string[] = ['is_deleted = 0'];
+  async listUsers(query: ListUsersQuery) {
+    const where: string[] = ['is_deleted = FALSE'];
     const args: unknown[] = [];
 
     const role = (query.role ?? '').toUpperCase();
@@ -165,8 +165,8 @@ export class AdminService {
       args.push(role);
     }
     const status = (query.status ?? '').toLowerCase();
-    if (status === 'active') where.push('is_active = 1');
-    if (status === 'locked' || status === 'inactive') where.push('is_active = 0');
+    if (status === 'active') where.push('is_active = TRUE');
+    if (status === 'locked' || status === 'inactive') where.push('is_active = FALSE');
 
     const q = (query.q ?? '').trim().toLowerCase();
     if (q) {
@@ -176,46 +176,53 @@ export class AdminService {
     }
 
     const whereSql = where.join(' AND ');
-    const total =
-      this.db.get<{ cnt: number }>(`SELECT COUNT(*) AS cnt FROM users WHERE ${whereSql}`, args)
-        ?.cnt ?? 0;
-    const rows = this.db.all<DbUserRow>(
+    const countRow = await this.db.get<{ cnt: number | string }>(
+      `SELECT COUNT(*) AS cnt FROM users WHERE ${whereSql}`,
+      args
+    );
+    const total = Number(countRow?.cnt ?? 0);
+    const rows = await this.db.all<DbUserRow>(
       `SELECT * FROM users WHERE ${whereSql} ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`,
       [...args, query.size, (query.page - 1) * query.size]
     );
     return buildPageResponse(rows.map(toPublicUser), query.page, query.size, total);
   }
 
-  createUser(input: CreateUserInput, actor: AdminActor) {
+  async createUser(input: CreateUserInput, actor: AdminActor) {
     const username = input.username.toLowerCase();
     const email = input.email.toLowerCase();
-    const dup = this.db.get('SELECT id FROM users WHERE LOWER(username) = ? OR LOWER(email) = ?', [
-      username,
-      email,
-    ]);
+    const dup = await this.db.get(
+      'SELECT id FROM users WHERE LOWER(username) = ? OR LOWER(email) = ?',
+      [username, email]
+    );
     if (dup) {
       throw new AppError(409, 'DUPLICATE_ACCOUNT', 'Email hoặc username đã tồn tại.');
     }
     const now = new Date().toISOString();
     const hash = bcrypt.hashSync(input.password, 10);
-    const inserted = this.db.run(
+    const inserted = await this.db.run(
       `INSERT INTO users (username, email, password_hash, display_name, bio, role, is_active, is_deleted, token_version, created_at, updated_at)
-       VALUES (?, ?, ?, ?, '', ?, 1, 0, 1, ?, ?)`,
+       VALUES (?, ?, ?, ?, '', ?, TRUE, FALSE, 1, ?, ?)`,
       [username, email, hash, sanitizePlainText(input.displayName, 120), input.role, now, now]
     );
-    const user = this.db.get<DbUserRow>('SELECT * FROM users WHERE id = ?', [
+    const user = (await this.db.get<DbUserRow>('SELECT * FROM users WHERE id = ?', [
       inserted.lastInsertRowid,
-    ])!;
-    this.audit(actor, 'ADMIN_USER_CREATE', 'USER', user.id, {
+    ]))!;
+    await this.audit(actor, 'ADMIN_USER_CREATE', 'USER', Number(user.id), {
       username: user.username,
       role: user.role,
     });
     return toPublicUser(user);
   }
 
-  updateUserStatus(id: number, isActive: boolean, reason: string | undefined, actor: AdminActor) {
-    const target = this.getActiveUserOrThrow(id);
-    if (!isActive && target.id === actor.id) {
+  async updateUserStatus(
+    id: number,
+    isActive: boolean,
+    reason: string | undefined,
+    actor: AdminActor
+  ) {
+    const target = await this.getActiveUserOrThrow(id);
+    if (!isActive && Number(target.id) === actor.id) {
       throw new AppError(
         400,
         'SELF_LOCK_FORBIDDEN',
@@ -225,8 +232,8 @@ export class AdminService {
     if (
       !isActive &&
       target.role === 'ADMIN' &&
-      target.is_active === 1 &&
-      this.countActiveAdmins() <= 1
+      toBool(target.is_active) &&
+      (await this.countActiveAdmins()) <= 1
     ) {
       throw new AppError(
         409,
@@ -236,33 +243,39 @@ export class AdminService {
     }
 
     const now = new Date().toISOString();
-    const activeInt = isActive ? 1 : 0;
-    this.db.run(
-      `UPDATE users
-       SET is_active = ?, token_version = token_version + 1,
-           failed_login_attempts = CASE WHEN ? = 1 THEN 0 ELSE failed_login_attempts END,
-           locked_until = CASE WHEN ? = 1 THEN NULL ELSE locked_until END,
-           updated_at = ?
-       WHERE id = ?`,
-      [activeInt, activeInt, activeInt, now, id]
-    );
-    const updated = this.db.get<DbUserRow>('SELECT * FROM users WHERE id = ?', [id])!;
-    this.audit(actor, isActive ? 'ADMIN_USER_UNLOCK' : 'ADMIN_USER_LOCK', 'USER', id, {
+    if (isActive) {
+      await this.db.run(
+        `UPDATE users
+         SET is_active = TRUE, token_version = token_version + 1,
+             failed_login_attempts = 0, locked_until = NULL, updated_at = ?
+         WHERE id = ?`,
+        [now, id]
+      );
+    } else {
+      await this.db.run(
+        `UPDATE users
+         SET is_active = FALSE, token_version = token_version + 1, updated_at = ?
+         WHERE id = ?`,
+        [now, id]
+      );
+    }
+    const updated = (await this.db.get<DbUserRow>('SELECT * FROM users WHERE id = ?', [id]))!;
+    await this.audit(actor, isActive ? 'ADMIN_USER_UNLOCK' : 'ADMIN_USER_LOCK', 'USER', id, {
       reason: sanitizePlainText(reason ?? '', 300),
     });
     return toPublicUser(updated);
   }
 
-  updateUserRole(id: number, role: UserRole, actor: AdminActor) {
-    const target = this.getActiveUserOrThrow(id);
-    if (target.id === actor.id && role !== 'ADMIN') {
+  async updateUserRole(id: number, role: UserRole, actor: AdminActor) {
+    const target = await this.getActiveUserOrThrow(id);
+    if (Number(target.id) === actor.id && role !== 'ADMIN') {
       throw new AppError(400, 'SELF_DEMOTE_FORBIDDEN', 'Không thể tự hạ quyền của chính mình.');
     }
     if (
       target.role === 'ADMIN' &&
-      target.is_active === 1 &&
+      toBool(target.is_active) &&
       role !== 'ADMIN' &&
-      this.countActiveAdmins() <= 1
+      (await this.countActiveAdmins()) <= 1
     ) {
       throw new AppError(
         409,
@@ -272,41 +285,41 @@ export class AdminService {
     }
 
     const now = new Date().toISOString();
-    this.db.run(
+    await this.db.run(
       'UPDATE users SET role = ?, token_version = token_version + 1, updated_at = ? WHERE id = ?',
       [role, now, id]
     );
-    const updated = this.db.get<DbUserRow>('SELECT * FROM users WHERE id = ?', [id])!;
-    this.audit(actor, 'ADMIN_ROLE_UPDATE', 'USER', id, {
+    const updated = (await this.db.get<DbUserRow>('SELECT * FROM users WHERE id = ?', [id]))!;
+    await this.audit(actor, 'ADMIN_ROLE_UPDATE', 'USER', id, {
       previousRole: target.role,
       newRole: role,
     });
     return toPublicUser(updated);
   }
 
-  resetUserPassword(id: number, newPassword: string | undefined, actor: AdminActor) {
-    const target = this.getActiveUserOrThrow(id);
+  async resetUserPassword(id: number, newPassword: string | undefined, actor: AdminActor) {
+    const target = await this.getActiveUserOrThrow(id);
     const temporaryPassword =
       newPassword || `Tmp@${crypto.randomBytes(6).toString('base64url')}9!`;
     const hash = bcrypt.hashSync(temporaryPassword, 10);
     const now = new Date().toISOString();
-    this.db.run(
+    await this.db.run(
       `UPDATE users
        SET password_hash = ?, token_version = token_version + 1,
            failed_login_attempts = 0, locked_until = NULL, updated_at = ?
        WHERE id = ?`,
       [hash, now, id]
     );
-    const updated = this.db.get<DbUserRow>('SELECT * FROM users WHERE id = ?', [id])!;
-    this.audit(actor, 'ADMIN_RESET_PASSWORD', 'USER', id, {
+    const updated = (await this.db.get<DbUserRow>('SELECT * FROM users WHERE id = ?', [id]))!;
+    await this.audit(actor, 'ADMIN_RESET_PASSWORD', 'USER', id, {
       targetUsername: target.username,
     });
     return { user: toPublicUser(updated), temporaryPassword };
   }
 
-  deleteUser(id: number, actor: AdminActor): void {
-    const target = this.getActiveUserOrThrow(id);
-    if (target.id === actor.id) {
+  async deleteUser(id: number, actor: AdminActor): Promise<void> {
+    const target = await this.getActiveUserOrThrow(id);
+    if (Number(target.id) === actor.id) {
       throw new AppError(
         400,
         'SELF_DELETE_FORBIDDEN',
@@ -315,8 +328,8 @@ export class AdminService {
     }
     if (
       target.role === 'ADMIN' &&
-      target.is_active === 1 &&
-      this.countActiveAdmins() <= 1
+      toBool(target.is_active) &&
+      (await this.countActiveAdmins()) <= 1
     ) {
       throw new AppError(
         409,
@@ -326,34 +339,38 @@ export class AdminService {
     }
 
     const now = new Date().toISOString();
-    this.db.run(
-      'UPDATE users SET is_deleted = 1, is_active = 0, deleted_at = ?, token_version = token_version + 1, updated_at = ? WHERE id = ?',
+    await this.db.run(
+      'UPDATE users SET is_deleted = TRUE, is_active = FALSE, deleted_at = ?, token_version = token_version + 1, updated_at = ? WHERE id = ?',
       [now, now, id]
     );
-    this.audit(actor, 'ADMIN_USER_DELETE', 'USER', id, {
+    await this.audit(actor, 'ADMIN_USER_DELETE', 'USER', id, {
       targetUsername: target.username,
     });
   }
 
-  listSources() {
-    const rows = this.db.all<SourceConfigRow>('SELECT * FROM source_configs ORDER BY id ASC');
+  async listSources() {
+    const rows = await this.db.all<SourceConfigRow>('SELECT * FROM source_configs ORDER BY id ASC');
     return rows.map((s) => this.toSourceDto(s));
   }
 
-  updateSource(rawId: string, input: UpdateSourceInput, actor: AdminActor) {
+  async updateSource(rawId: string, input: UpdateSourceInput, actor: AdminActor) {
     const id = rawId.toUpperCase();
-    const existing = this.db.get<SourceConfigRow>('SELECT * FROM source_configs WHERE id = ?', [id]);
+    const existing = await this.db.get<SourceConfigRow>('SELECT * FROM source_configs WHERE id = ?', [
+      id,
+    ]);
     if (!existing) {
       throw new AppError(404, 'SOURCE_NOT_FOUND', `Không tìm thấy nguồn CTI "${id}".`);
     }
     const now = new Date().toISOString();
-    this.db.run(
+    await this.db.run(
       `UPDATE source_configs SET enabled = ?, mode = ?, timeout_ms = ?, cache_ttl_sec = ?, updated_at = ?
        WHERE id = ?`,
-      [input.enabled ? 1 : 0, input.mode, input.timeoutMs, input.cacheTtlSec, now, id]
+      [input.enabled, input.mode, input.timeoutMs, input.cacheTtlSec, now, id]
     );
-    const updated = this.db.get<SourceConfigRow>('SELECT * FROM source_configs WHERE id = ?', [id])!;
-    this.audit(actor, 'ADMIN_SOURCE_UPDATE', 'SOURCE', id, {
+    const updated = (await this.db.get<SourceConfigRow>('SELECT * FROM source_configs WHERE id = ?', [
+      id,
+    ]))!;
+    await this.audit(actor, 'ADMIN_SOURCE_UPDATE', 'SOURCE', id, {
       enabled: input.enabled,
       mode: input.mode,
       timeoutMs: input.timeoutMs,
@@ -362,7 +379,7 @@ export class AdminService {
     return this.toSourceDto(updated);
   }
 
-  listAuditLogs(query: ListAuditLogsQuery) {
+  async listAuditLogs(query: ListAuditLogsQuery) {
     const where: string[] = ['1=1'];
     const args: unknown[] = [];
 
@@ -395,32 +412,39 @@ export class AdminService {
     }
 
     const whereSql = where.join(' AND ');
-    const total =
-      this.db.get<{ cnt: number }>(`SELECT COUNT(*) AS cnt FROM audit_logs WHERE ${whereSql}`, args)
-        ?.cnt ?? 0;
-    const rows = this.db.all(
-      `SELECT id, actor_id AS actorId, actor_username AS actorUsername, action,
-              target_type AS targetType, target_id AS targetId, status,
-              ip_address AS ipAddress, correlation_id AS correlationId, details,
-              created_at AS createdAt
+    const countRow = await this.db.get<{ cnt: number | string }>(
+      `SELECT COUNT(*) AS cnt FROM audit_logs WHERE ${whereSql}`,
+      args
+    );
+    const total = Number(countRow?.cnt ?? 0);
+    const rows = await this.db.all<any>(
+      `SELECT id, actor_id AS "actorId", actor_username AS "actorUsername", action,
+              target_type AS "targetType", target_id AS "targetId", status,
+              ip_address AS "ipAddress", correlation_id AS "correlationId", details,
+              created_at AS "createdAt"
        FROM audit_logs
        WHERE ${whereSql}
        ORDER BY created_at DESC, id DESC
        LIMIT ? OFFSET ?`,
       [...args, query.size, (query.page - 1) * query.size]
     );
-    return buildPageResponse(rows, query.page, query.size, total);
+    const normalized = rows.map((r) => ({
+      ...r,
+      id: Number(r.id),
+      actorId: r.actorId === null || r.actorId === undefined ? null : Number(r.actorId),
+      createdAt: toIsoString(r.createdAt),
+    }));
+    return buildPageResponse(normalized, query.page, query.size, total);
   }
 
-  getAlertConfig() {
-    return toAlertConfigDto(this.getOrInitAlertConfig());
+  async getAlertConfig() {
+    return toAlertConfigDto(await this.getOrInitAlertConfig());
   }
 
-  updateAlertConfig(input: AlertConfigInput, actor: AdminActor) {
-    const existing = this.getOrInitAlertConfig();
+  async updateAlertConfig(input: AlertConfigInput, actor: AdminActor) {
+    const existing = await this.getOrInitAlertConfig();
     const webhookUrl = (input.webhookUrl ?? '').trim();
 
-    // TC-WCH-03: strictly enforce PrivateIpGuard whenever webhookUrl is provided
     if (webhookUrl) {
       assertSafeWebhookUrl(webhookUrl);
     } else if (input.webhookEnabled) {
@@ -441,36 +465,35 @@ export class AdminService {
         : existing.telegram_bot_token;
 
     const now = new Date().toISOString();
-    this.db.run(
+    await this.db.run(
       `UPDATE alert_config
        SET webhook_enabled = ?, webhook_url = ?, webhook_secret = ?,
            telegram_enabled = ?, telegram_bot_token = ?, telegram_chat_id = ?, updated_at = ?
        WHERE id = 1`,
       [
-        input.webhookEnabled ? 1 : 0,
+        input.webhookEnabled,
         webhookUrl,
         nextSecret,
-        input.telegramEnabled ? 1 : 0,
+        input.telegramEnabled,
         nextBotToken,
         sanitizePlainText(input.telegramChatId ?? '', 120),
         now,
       ]
     );
-    this.audit(actor, 'ADMIN_ALERTS_UPDATE', 'ALERT_CONFIG', 1, {
+    await this.audit(actor, 'ADMIN_ALERTS_UPDATE', 'ALERT_CONFIG', 1, {
       webhookEnabled: input.webhookEnabled,
       telegramEnabled: input.telegramEnabled,
     });
-    return toAlertConfigDto(this.getOrInitAlertConfig());
+    return toAlertConfigDto(await this.getOrInitAlertConfig());
   }
 
-  testAlertChannel(channel: 'webhook' | 'telegram'): { ok: boolean; message: string } {
-    const cfg = this.getOrInitAlertConfig();
+  async testAlertChannel(channel: 'webhook' | 'telegram'): Promise<{ ok: boolean; message: string }> {
+    const cfg = await this.getOrInitAlertConfig();
 
     if (channel === 'webhook') {
       if (!cfg.webhook_url) {
         throw new AppError(400, 'WEBHOOK_NOT_CONFIGURED', 'Chưa cấu hình Webhook URL.');
       }
-      // Always re-verify SSRF guard before testing (never send outbound HTTP to private hosts!)
       const safeUrl = assertSafeWebhookUrl(cfg.webhook_url);
       return {
         ok: true,

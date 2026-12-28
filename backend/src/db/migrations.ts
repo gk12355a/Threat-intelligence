@@ -1,10 +1,10 @@
+import { AsyncDbClient } from '../adapters/db/types';
 import { DbClient } from './types';
 
 /**
  * Mirrors db/postgres/V1__init.sql in SQLite syntax for zero-infra local dev & automated testing.
  */
-export function runMigrations(db: DbClient): void {
-  db.exec(`
+export const SQLITE_SCHEMA_SQL = `
     CREATE TABLE IF NOT EXISTS users (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       username TEXT NOT NULL UNIQUE,
@@ -301,5 +301,16 @@ export function runMigrations(db: DbClient): void {
     CREATE INDEX IF NOT EXISTS idx_notifications_user_read_created ON notifications(user_id, is_read, created_at DESC, id DESC);
     CREATE INDEX IF NOT EXISTS idx_feed_runs_feed_started ON feed_runs(feed_id, started_at DESC, id DESC);
     CREATE INDEX IF NOT EXISTS idx_audit_logs_action_status_created ON audit_logs(action, status, created_at DESC, id DESC);
-  `);
+  `;
+
+export function runMigrations(db: DbClient): void {
+  db.exec(SQLITE_SCHEMA_SQL);
+}
+
+export async function runMigrationsAsync(db: AsyncDbClient): Promise<void> {
+  if (db.dialect === 'postgres' && typeof db.runMigrations === 'function') {
+    await db.runMigrations();
+    return;
+  }
+  await db.exec(SQLITE_SCHEMA_SQL);
 }

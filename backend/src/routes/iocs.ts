@@ -1,10 +1,10 @@
 import { Router, RequestHandler } from 'express';
 import { z } from 'zod';
-import { SlidingWindowRateLimiter } from '../adapters/rateLimiter';
+import { AsyncDbClient } from '../adapters/db/types';
+import { AsyncRateLimiter } from '../adapters/rateLimiter/redisRateLimiterAdapter';
 import { AppConfig } from '../config/env';
-import { DbClient } from '../db/types';
 import { createUserRateLimitMiddleware } from '../middleware/rateLimit';
-import { logAudit } from '../security/audit';
+import { logAuditAsync } from '../security/audit';
 import { extractIocsFromText } from '../security/iocExtractor';
 import { IocService } from '../services/iocService';
 import {
@@ -38,10 +38,10 @@ const relationSchema = z.object({
 });
 
 export function createIocsRouter(
-  db: DbClient,
+  db: AsyncDbClient,
   iocService: IocService,
   requireAuth: RequestHandler,
-  limiter: SlidingWindowRateLimiter,
+  limiter: AsyncRateLimiter,
   config: AppConfig,
   ruleRegistry: RuleGeneratorRegistry = defaultRuleGeneratorRegistry
 ): Router {
@@ -62,7 +62,7 @@ export function createIocsRouter(
         recordHistory: true,
       });
 
-      logAudit(db, {
+      await logAuditAsync(db, {
         actorId: req.user!.id,
         actorUsername: req.user!.username,
         action: 'IOC_LOOKUP',
@@ -90,12 +90,12 @@ export function createIocsRouter(
     }
   });
 
-  router.get('/iocs', requireAuth, (req, res, next) => {
+  router.get('/iocs', requireAuth, async (req, res, next) => {
     try {
       const page = parsePositiveInt(req.query.page, 1, 1, 10000);
       const size = parsePositiveInt(req.query.size, 20, 1, 100);
       const entityId = req.query.entityId ? Number(req.query.entityId) : undefined;
-      const result = iocService.list({
+      const result = await iocService.list({
         page,
         size,
         sort: typeof req.query.sort === 'string' ? req.query.sort : undefined,
@@ -115,68 +115,70 @@ export function createIocsRouter(
     }
   });
 
-  router.get('/iocs/:id', requireAuth, (req, res, next) => {
+  router.get('/iocs/:id', requireAuth, async (req, res, next) => {
     try {
       const id = parsePositiveInt(req.params.id, 0, 1, 1_000_000_000);
-      res.status(200).json(iocService.getById(id, req.user!.id));
+      res.status(200).json(await iocService.getById(id, req.user!.id));
     } catch (err) {
       next(err);
     }
   });
 
-  router.get('/iocs/:id/score-history', requireAuth, (req, res, next) => {
+  router.get('/iocs/:id/score-history', requireAuth, async (req, res, next) => {
     try {
       const id = parsePositiveInt(req.params.id, 0, 1, 1_000_000_000);
-      res.status(200).json({ items: iocService.getScoreHistory(id) });
+      res.status(200).json({ items: await iocService.getScoreHistory(id) });
     } catch (err) {
       next(err);
     }
   });
 
-  router.post('/iocs/:id/tags', requireAuth, (req, res, next) => {
+  router.post('/iocs/:id/tags', requireAuth, async (req, res, next) => {
     try {
       const id = parsePositiveInt(req.params.id, 0, 1, 1_000_000_000);
       const body = tagSchema.parse(req.body);
-      res.status(201).json({ tags: iocService.addTag(id, body.name) });
+      res.status(201).json({ tags: await iocService.addTag(id, body.name) });
     } catch (err) {
       next(err);
     }
   });
 
-  router.delete('/iocs/:id/tags/:tagId', requireAuth, (req, res, next) => {
+  router.delete('/iocs/:id/tags/:tagId', requireAuth, async (req, res, next) => {
     try {
       const id = parsePositiveInt(req.params.id, 0, 1, 1_000_000_000);
       const tagId = parsePositiveInt(req.params.tagId, 0, 1, 1_000_000_000);
-      res.status(200).json({ tags: iocService.removeTag(id, tagId) });
+      res.status(200).json({ tags: await iocService.removeTag(id, tagId) });
     } catch (err) {
       next(err);
     }
   });
 
-  router.post('/iocs/:id/mitre', requireAuth, (req, res, next) => {
+  router.post('/iocs/:id/mitre', requireAuth, async (req, res, next) => {
     try {
       const id = parsePositiveInt(req.params.id, 0, 1, 1_000_000_000);
       const body = mitreSchema.parse(req.body);
-      res.status(201).json({ mitreTechniques: iocService.addMitre(id, body.techniqueId) });
+      res.status(201).json({ mitreTechniques: await iocService.addMitre(id, body.techniqueId) });
     } catch (err) {
       next(err);
     }
   });
 
-  router.delete('/iocs/:id/mitre/:techniqueId', requireAuth, (req, res, next) => {
+  router.delete('/iocs/:id/mitre/:techniqueId', requireAuth, async (req, res, next) => {
     try {
       const id = parsePositiveInt(req.params.id, 0, 1, 1_000_000_000);
-      res.status(200).json({ mitreTechniques: iocService.removeMitre(id, req.params.techniqueId) });
+      res.status(200).json({
+        mitreTechniques: await iocService.removeMitre(id, req.params.techniqueId),
+      });
     } catch (err) {
       next(err);
     }
   });
 
-  router.post('/iocs/:id/relations', requireAuth, (req, res, next) => {
+  router.post('/iocs/:id/relations', requireAuth, async (req, res, next) => {
     try {
       const id = parsePositiveInt(req.params.id, 0, 1, 1_000_000_000);
       const body = relationSchema.parse(req.body);
-      const relations = iocService.addRelation(
+      const relations = await iocService.addRelation(
         id,
         body.entityId,
         body.relationType,
@@ -189,31 +191,31 @@ export function createIocsRouter(
     }
   });
 
-  router.delete('/iocs/:id/relations/:relId', requireAuth, (req, res, next) => {
+  router.delete('/iocs/:id/relations/:relId', requireAuth, async (req, res, next) => {
     try {
       const id = parsePositiveInt(req.params.id, 0, 1, 1_000_000_000);
       const relId = parsePositiveInt(req.params.relId, 0, 1, 1_000_000_000);
-      res.status(200).json({ relations: iocService.removeRelation(id, relId) });
+      res.status(200).json({ relations: await iocService.removeRelation(id, relId) });
     } catch (err) {
       next(err);
     }
   });
 
-  router.get('/iocs/:id/graph', requireAuth, (req, res, next) => {
+  router.get('/iocs/:id/graph', requireAuth, async (req, res, next) => {
     try {
       const id = parsePositiveInt(req.params.id, 0, 1, 1_000_000_000);
-      res.status(200).json(iocService.buildGraph(id, req.query.depth, req.query.maxNodes));
+      res.status(200).json(await iocService.buildGraph(id, req.query.depth, req.query.maxNodes));
     } catch (err) {
       next(err);
     }
   });
 
-  router.get('/iocs/:id/rules', requireAuth, (req, res, next) => {
+  router.get('/iocs/:id/rules', requireAuth, async (req, res, next) => {
     try {
       const id = parsePositiveInt(req.params.id, 0, 1, 1_000_000_000);
       const fmt = String(req.query.type ?? 'sigma').toLowerCase();
       ruleRegistry.get(fmt);
-      const detail = iocService.getById(id, req.user!.id);
+      const detail = await iocService.getById(id, req.user!.id);
       const generated = ruleRegistry.generate(
         fmt,
         detail.defangedValue,

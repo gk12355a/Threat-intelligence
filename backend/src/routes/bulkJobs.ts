@@ -19,7 +19,7 @@ export function createBulkJobsRouter(bulkService: BulkService, requireAuth: Requ
     res.status(200).send(csv);
   });
 
-  router.post('/bulk-jobs', requireAuth, upload.single('file'), (req, res, next) => {
+  router.post('/bulk-jobs', requireAuth, upload.single('file'), async (req, res, next) => {
     try {
       let filename = 'bulk-upload.csv';
       let entries: { raw: string; note?: string }[] = [];
@@ -51,39 +51,39 @@ export function createBulkJobsRouter(bulkService: BulkService, requireAuth: Requ
         throw new AppError(400, 'INVALID_BULK_INPUT', 'Thiếu dữ liệu bulk job.');
       }
 
-      const result = bulkService.createJobFromEntries(req.user!.id, filename, entries);
+      const result = await bulkService.createJobFromEntries(req.user!.id, filename, entries);
       res.status(201).json(result);
     } catch (err) {
       next(err);
     }
   });
 
-  router.get('/bulk-jobs', requireAuth, (req, res, next) => {
+  router.get('/bulk-jobs', requireAuth, async (req, res, next) => {
     try {
       const page = parsePositiveInt(req.query.page, 1, 1, 10000);
       const size = parsePositiveInt(req.query.size, 20, 1, 100);
-      res.status(200).json(bulkService.listJobs(req.user!.id, req.user!.role, page, size));
+      res.status(200).json(await bulkService.listJobs(req.user!.id, req.user!.role, page, size));
     } catch (err) {
       next(err);
     }
   });
 
-  router.get('/bulk-jobs/:id', requireAuth, (req, res, next) => {
+  router.get('/bulk-jobs/:id', requireAuth, async (req, res, next) => {
     try {
       const id = parsePositiveInt(req.params.id, 0, 1, 1_000_000_000);
-      res.status(200).json(bulkService.getJob(id, req.user!.id, req.user!.role));
+      res.status(200).json(await bulkService.getJob(id, req.user!.id, req.user!.role));
     } catch (err) {
       next(err);
     }
   });
 
-  router.get('/bulk-jobs/:id/items', requireAuth, (req, res, next) => {
+  router.get('/bulk-jobs/:id/items', requireAuth, async (req, res, next) => {
     try {
       const id = parsePositiveInt(req.params.id, 0, 1, 1_000_000_000);
       const page = parsePositiveInt(req.query.page, 1, 1, 10000);
       const size = parsePositiveInt(req.query.size, 20, 1, 200);
       res.status(200).json(
-        bulkService.listJobItems(id, req.user!.id, req.user!.role, {
+        await bulkService.listJobItems(id, req.user!.id, req.user!.role, {
           page,
           size,
           status: typeof req.query.status === 'string' && req.query.status ? req.query.status : undefined,
@@ -96,19 +96,19 @@ export function createBulkJobsRouter(bulkService: BulkService, requireAuth: Requ
     }
   });
 
-  router.post('/bulk-jobs/:id/retry-failed', requireAuth, (req, res, next) => {
+  router.post('/bulk-jobs/:id/retry-failed', requireAuth, async (req, res, next) => {
     try {
       const id = parsePositiveInt(req.params.id, 0, 1, 1_000_000_000);
-      res.status(200).json(bulkService.retryFailed(id, req.user!.id, req.user!.role));
+      res.status(200).json(await bulkService.retryFailed(id, req.user!.id, req.user!.role));
     } catch (err) {
       next(err);
     }
   });
 
-  router.get('/bulk-jobs/:id/export', requireAuth, (req, res, next) => {
+  router.get('/bulk-jobs/:id/export', requireAuth, async (req, res, next) => {
     try {
       const id = parsePositiveInt(req.params.id, 0, 1, 1_000_000_000);
-      const { filename, content } = bulkService.exportJobCsv(id, req.user!.id, req.user!.role);
+      const { filename, content } = await bulkService.exportJobCsv(id, req.user!.id, req.user!.role);
       res.setHeader('Content-Type', 'text/csv; charset=utf-8');
       res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
       res.status(200).send(content);

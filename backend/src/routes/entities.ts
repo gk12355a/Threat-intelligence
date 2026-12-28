@@ -1,8 +1,8 @@
 import { Router, RequestHandler } from 'express';
 import { z } from 'zod';
-import { DbClient } from '../db/types';
+import { AsyncDbClient, toIsoString } from '../adapters/db/types';
 import { requireRole } from '../middleware/auth';
-import { logAudit } from '../security/audit';
+import { logAuditAsync } from '../security/audit';
 import { sanitizePlainText } from '../security/sanitizer';
 import { IocRow, IocService } from '../services/iocService';
 import { AppError, buildPageResponse, parsePositiveInt } from '../utils/errors';
@@ -20,32 +20,32 @@ interface EntityRow {
   name: string;
   description: string;
   aliases: string;
-  created_at: string;
-  updated_at: string;
-  ioc_count?: number;
+  created_at: string | Date;
+  updated_at: string | Date;
+  ioc_count?: number | string;
 }
 
 function toEntityDto(r: EntityRow) {
   return {
-    id: r.id,
+    id: Number(r.id),
     type: r.type,
     name: r.name,
     description: r.description,
     aliases: r.aliases,
-    linkedIocCount: r.ioc_count ?? 0,
-    createdAt: r.created_at,
-    updatedAt: r.updated_at,
+    linkedIocCount: Number(r.ioc_count ?? 0),
+    createdAt: toIsoString(r.created_at),
+    updatedAt: toIsoString(r.updated_at),
   };
 }
 
 export function createEntitiesRouter(
-  db: DbClient,
+  db: AsyncDbClient,
   iocService: IocService,
   requireAuth: RequestHandler
 ): Router {
   const router = Router();
 
-  router.get('/entities', requireAuth, (req, res, next) => {
+  router.get('/entities', requireAuth, async (req, res, next) => {
     try {
       const page = parsePositiveInt(req.query.page, 1, 1, 1000);
       const size = parsePositiveInt(req.query.size, 20, 1, 100);
@@ -65,9 +65,12 @@ export function createEntitiesRouter(
       }
 
       const whereSql = where.join(' AND ');
-      const total =
-        db.get<{ cnt: number }>(`SELECT COUNT(*) AS cnt FROM entities e WHERE ${whereSql}`, args)?.cnt ?? 0;
-      const rows = db.all<EntityRow>(
+      const countRow = await db.get<{ cnt: number | string }>(
+        `SELECT COUNT(*) AS cnt FROM entities e WHERE ${whereSql}`,
+        args
+      );
+      const total = Number(countRow?.cnt ?? 0);
+      const rows = await db.all<EntityRow>(
         `SELECT e.*, COALESCE(rc.ioc_count, 0) AS ioc_count
          FROM entities e
          LEFT JOIN (
@@ -86,10 +89,10 @@ export function createEntitiesRouter(
     }
   });
 
-  router.get('/entities/:id', requireAuth, (req, res, next) => {
+  router.get('/entities/:id', requireAuth, async (req, res, next) => {
     try {
       const id = parsePositiveInt(req.params.id, 0, 1, 1_000_000_000);
-      const row = db.get<EntityRow>(
+      const row = await db.get<EntityRow>(
         `SELECT e.*, COALESCE(rc.ioc_count, 0) AS ioc_count
          FROM entities e
          LEFT JOIN (
@@ -104,7 +107,7 @@ export function createEntitiesRouter(
       if (!row) {
         throw new AppError(404, 'ENTITY_NOT_FOUND', `Không tìm thấy thực thể #${id}.`);
       }
-      const linkedRows = db.all<IocRow>(
+      const linkedRows = await db.all<IocRow>(
         `SELECT DISTINCT i.* FROM iocs i
          INNER JOIN ioc_relations r ON r.ioc_id = i.id
          WHERE r.entity_id = ?
@@ -113,14 +116,14 @@ export function createEntitiesRouter(
       );
       res.status(200).json({
         ...toEntityDto(row),
-        linkedIocs: iocService.toSummaries(linkedRows),
+        linkedIocs: await iocService.toSummaries(linkedRows),
       });
     } catch (err) {
       next(err);
     }
   });
 
-  router.post('/entities', requireAuth, requireRole('ANALYST', 'ADMIN'), (req, res, next) => {
+  router.post('/entities', requireAuth, requireRole('ANALYST', 'ADMIN'), async (req, res, next) => {
     try {
       const body = entitySchema.parse(req.body);
       const name = sanitizePlainText(body.name, 120);
@@ -128,7 +131,7 @@ export function createEntitiesRouter(
       const aliases = sanitizePlainText(body.aliases ?? '', 500);
       const now = new Date().toISOString();
 
-      const dup = db.get('SELECT id FROM entities WHERE type = ? AND LOWER(name) = LOWER(?)', [
+      const dup = await db.get('SELECT id FROM entities WHERE type = ? AND LOWER(name) = LOWER(?)', [
         body.type,
         name,
       ]);
@@ -136,19 +139,21 @@ export function createEntitiesRouter(
         throw new AppError(409, 'DUPLICATE_ENTITY', `Thực thể "${name}" (${body.type}) đã tồn tại.`);
       }
 
-      const inserted = db.run(
+      const inserted = await db.run(
         `INSERT INTO entities (type, name, description, aliases, created_at, updated_at)
          VALUES (?, ?, ?, ?, ?, ?)`,
         [body.type, name, description, aliases, now, now]
       );
-      const row = db.get<EntityRow>('SELECT * FROM entities WHERE id = ?', [inserted.lastInsertRowid])!;
+      const row = (await db.get<EntityRow>('SELECT * FROM entities WHERE id = ?', [
+        inserted.lastInsertRowid,
+      ]))!;
 
-      logAudit(db, {
+      await logAuditAsync(db, {
         actorId: req.user!.id,
         actorUsername: req.user!.username,
         action: 'ENTITY_CREATE',
         targetType: 'ENTITY',
-        targetId: row.id,
+        targetId: Number(row.id),
         status: 'SUCCESS',
         ipAddress: req.ip,
         correlationId: req.correlationId,
@@ -161,11 +166,11 @@ export function createEntitiesRouter(
     }
   });
 
-  router.put('/entities/:id', requireAuth, requireRole('ANALYST', 'ADMIN'), (req, res, next) => {
+  router.put('/entities/:id', requireAuth, requireRole('ANALYST', 'ADMIN'), async (req, res, next) => {
     try {
       const id = parsePositiveInt(req.params.id, 0, 1, 1_000_000_000);
       const body = entitySchema.parse(req.body);
-      const existing = db.get<EntityRow>('SELECT * FROM entities WHERE id = ?', [id]);
+      const existing = await db.get<EntityRow>('SELECT * FROM entities WHERE id = ?', [id]);
       if (!existing) {
         throw new AppError(404, 'ENTITY_NOT_FOUND', `Không tìm thấy thực thể #${id}.`);
       }
@@ -175,7 +180,7 @@ export function createEntitiesRouter(
       const aliases = sanitizePlainText(body.aliases ?? '', 500);
       const now = new Date().toISOString();
 
-      const dup = db.get(
+      const dup = await db.get(
         'SELECT id FROM entities WHERE type = ? AND LOWER(name) = LOWER(?) AND id != ?',
         [body.type, name, id]
       );
@@ -183,11 +188,11 @@ export function createEntitiesRouter(
         throw new AppError(409, 'DUPLICATE_ENTITY', `Thực thể "${name}" (${body.type}) đã tồn tại.`);
       }
 
-      db.run(
+      await db.run(
         'UPDATE entities SET type = ?, name = ?, description = ?, aliases = ?, updated_at = ? WHERE id = ?',
         [body.type, name, description, aliases, now, id]
       );
-      const row = db.get<EntityRow>(
+      const row = (await db.get<EntityRow>(
         `SELECT e.*, COALESCE(rc.ioc_count, 0) AS ioc_count
          FROM entities e
          LEFT JOIN (
@@ -198,27 +203,26 @@ export function createEntitiesRouter(
          ) rc ON rc.entity_id = e.id
          WHERE e.id = ?`,
         [id, id]
-      )!;
+      ))!;
       res.status(200).json(toEntityDto(row));
     } catch (err) {
       next(err);
     }
   });
 
-  router.delete('/entities/:id', requireAuth, requireRole('ANALYST', 'ADMIN'), (req, res, next) => {
+  router.delete('/entities/:id', requireAuth, requireRole('ANALYST', 'ADMIN'), async (req, res, next) => {
     try {
       const id = parsePositiveInt(req.params.id, 0, 1, 1_000_000_000);
-      const existing = db.get<EntityRow>('SELECT * FROM entities WHERE id = ?', [id]);
+      const existing = await db.get<EntityRow>('SELECT * FROM entities WHERE id = ?', [id]);
       if (!existing) {
         throw new AppError(404, 'ENTITY_NOT_FOUND', `Không tìm thấy thực thể #${id}.`);
       }
-      // FK-safe cascade delete of relations inside transaction
-      db.transaction(() => {
-        db.run('DELETE FROM ioc_relations WHERE entity_id = ?', [id]);
-        db.run('DELETE FROM entities WHERE id = ?', [id]);
+      await db.transaction(async (tx) => {
+        await tx.run('DELETE FROM ioc_relations WHERE entity_id = ?', [id]);
+        await tx.run('DELETE FROM entities WHERE id = ?', [id]);
       });
 
-      logAudit(db, {
+      await logAuditAsync(db, {
         actorId: req.user!.id,
         actorUsername: req.user!.username,
         action: 'ENTITY_DELETE',
@@ -236,17 +240,21 @@ export function createEntitiesRouter(
     }
   });
 
-  router.get('/mitre', requireAuth, (req, res) => {
-    const q = typeof req.query.q === 'string' ? req.query.q.trim().toLowerCase() : '';
-    const rows = q
-      ? db.all(
-          `SELECT id, name, tactic, description FROM mitre_techniques
-           WHERE LOWER(id) LIKE ? OR LOWER(name) LIKE ? OR LOWER(tactic) LIKE ?
-           ORDER BY id ASC`,
-          [`%${q}%`, `%${q}%`, `%${q}%`]
-        )
-      : db.all('SELECT id, name, tactic, description FROM mitre_techniques ORDER BY id ASC');
-    res.status(200).json({ items: rows });
+  router.get('/mitre', requireAuth, async (req, res, next) => {
+    try {
+      const q = typeof req.query.q === 'string' ? req.query.q.trim().toLowerCase() : '';
+      const rows = q
+        ? await db.all(
+            `SELECT id, name, tactic, description FROM mitre_techniques
+             WHERE LOWER(id) LIKE ? OR LOWER(name) LIKE ? OR LOWER(tactic) LIKE ?
+             ORDER BY id ASC`,
+            [`%${q}%`, `%${q}%`, `%${q}%`]
+          )
+        : await db.all('SELECT id, name, tactic, description FROM mitre_techniques ORDER BY id ASC');
+      res.status(200).json({ items: rows });
+    } catch (err) {
+      next(err);
+    }
   });
 
   return router;

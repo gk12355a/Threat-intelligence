@@ -1,22 +1,24 @@
-import { createApp } from './app';
+import { createAsyncApp } from './app';
 import { logger } from './security/logger';
 
-function main(): void {
-  const ctx = createApp();
-  const { app, config, db, watchlistService } = ctx;
+async function main(): Promise<void> {
+  const ctx = await createAsyncApp();
+  const { app, config, db, cache, rateLimiter, broker, watchlistService } = ctx;
 
   // Periodic background watchlist evaluator (every 5 minutes)
   const watchlistTimer = setInterval(() => {
-    try {
-      const result = watchlistService.checkNow();
-      if (result.alertsCreated > 0) {
-        logger.info('Watchlist background check created alerts', result);
+    void (async () => {
+      try {
+        const result = await watchlistService.checkNow();
+        if (result.alertsCreated > 0) {
+          logger.info('Watchlist background check created alerts', result);
+        }
+      } catch (err) {
+        logger.error('Watchlist background check failed', {
+          error: err instanceof Error ? err.message : String(err),
+        });
       }
-    } catch (err) {
-      logger.error('Watchlist background check failed', {
-        error: err instanceof Error ? err.message : String(err),
-      });
-    }
+    })();
   }, 5 * 60 * 1000);
   watchlistTimer.unref();
 
@@ -25,28 +27,56 @@ function main(): void {
       port: config.port,
       nodeEnv: config.nodeEnv,
       dbDriver: db.driver,
-      cacheDriver: ctx.cache.driver,
-      brokerDriver: ctx.broker.driver,
+      cacheDriver: cache.driver,
+      rateLimiterDriver: rateLimiter.driver,
+      brokerDriver: broker.driver,
       corsOrigins: config.corsAllowedOrigins,
     });
   });
 
+  let shuttingDown = false;
   const shutdown = (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
     logger.info('Shutting down SentinelCTI backend', { signal });
     clearInterval(watchlistTimer);
+
     server.close(() => {
-      try {
-        db.close();
-      } catch {
-        // ignore close error
-      }
-      process.exit(0);
+      void (async () => {
+        try {
+          await broker.close?.();
+        } catch {
+          // ignore
+        }
+        try {
+          await cache.close();
+        } catch {
+          // ignore
+        }
+        try {
+          await rateLimiter.close();
+        } catch {
+          // ignore
+        }
+        try {
+          await db.close();
+        } catch {
+          // ignore
+        }
+        process.exit(0);
+      })();
     });
-    setTimeout(() => process.exit(1), 5000).unref();
+
+    setTimeout(() => process.exit(1), 8000).unref();
   };
 
   process.on('SIGINT', () => shutdown('SIGINT'));
   process.on('SIGTERM', () => shutdown('SIGTERM'));
 }
 
-main();
+main().catch((err) => {
+  logger.error('FATAL: SentinelCTI failed to start', {
+    error: err instanceof Error ? err.message : String(err),
+  });
+  process.exit(1);
+});

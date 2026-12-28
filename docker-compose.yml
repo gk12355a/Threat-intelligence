@@ -1,7 +1,6 @@
 # SentinelCTI — 5-Container Lab Architecture (matches NFR-RES-01 <= 2.7 GB RAM budget)
-# Note: When running locally WITHOUT Docker/Postgres/Redis/RabbitMQ/Kafka, the backend
-# automatically uses embedded SQLite (node:sqlite), In-Memory LRU + Sliding Window
-# Rate Limiter, and In-Memory Async Queue with Retry + DLQ.
+# Defaults to real PostgreSQL 16 + Redis 7 + RabbitMQ 3 in Docker Compose.
+# Override DB_DRIVER=sqlite / CACHE_DRIVER=memory / BROKER_DRIVER=memory for zero-infra mode.
 
 services:
   frontend:
@@ -32,18 +31,25 @@ services:
       PORT: 8080
       NODE_ENV: production
       JWT_SECRET: ${JWT_SECRET:?JWT_SECRET is required}
-      CORS_ALLOWED_ORIGINS: http://localhost:5173,http://127.0.0.1:5173
-      DB_DRIVER: ${DB_DRIVER:-sqlite}
+      CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-http://localhost:5173,http://127.0.0.1:5173}
+      DB_DRIVER: ${DB_DRIVER:-postgres}
       SQLITE_PATH: /app/data/sentinelcti.db
-      POSTGRES_HOST: postgres
-      POSTGRES_PORT: 5432
+      DATABASE_URL: ${DATABASE_URL:-}
+      POSTGRES_HOST: ${POSTGRES_HOST:-postgres}
+      POSTGRES_PORT: ${POSTGRES_PORT:-5432}
       POSTGRES_DB: ${POSTGRES_DB:-sentinelcti}
       POSTGRES_USER: ${POSTGRES_USER:-sentinel}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-sentinel_lab_pass}
-      CACHE_DRIVER: ${CACHE_DRIVER:-memory}
-      REDIS_URL: redis://redis:6379
-      BROKER_DRIVER: ${BROKER_DRIVER:-memory}
-      RABBITMQ_URL: amqp://sentinel:sentinel_lab_pass@rabbitmq:5672
+      POSTGRES_SSL: ${POSTGRES_SSL:-false}
+      DB_POOL_MAX: ${DB_POOL_MAX:-10}
+      CACHE_DRIVER: ${CACHE_DRIVER:-redis}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379}
+      REDIS_KEY_PREFIX: ${REDIS_KEY_PREFIX:-sentinelcti:}
+      BROKER_DRIVER: ${BROKER_DRIVER:-rabbitmq}
+      RABBITMQ_URL: ${RABBITMQ_URL:-amqp://sentinel:sentinel_lab_pass@rabbitmq:5672}
+      RABBITMQ_EXCHANGE: ${RABBITMQ_EXCHANGE:-sentinel.direct}
+      RABBITMQ_DLX: ${RABBITMQ_DLX:-sentinel.dlx}
+      RABBITMQ_DLQ: ${RABBITMQ_DLQ:-sentinel.dlq}
       KAFKA_BROKERS: ${KAFKA_BROKERS:-}
       CTI_DEFAULT_MODE: ${CTI_DEFAULT_MODE:-MOCK}
       VIRUSTOTAL_API_KEY: ${VIRUSTOTAL_API_KEY:-}
@@ -53,6 +59,7 @@ services:
       MALWAREBAZAAR_AUTH_KEY: ${MALWAREBAZAAR_AUTH_KEY:-}
     volumes:
       - backend_data:/app/data
+      - ./db/postgres:/app/db/postgres:ro
     depends_on:
       postgres:
         condition: service_healthy
@@ -84,6 +91,7 @@ services:
       - pg_data:/var/lib/postgresql/data
       - ./db/postgres/V1__init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
       - ./db/postgres/V2__seed_lab.sql:/docker-entrypoint-initdb.d/02_seed.sql:ro
+      - ./db/postgres/V3__indexes_perf.sql:/docker-entrypoint-initdb.d/03_indexes_perf.sql:ro
     deploy:
       resources:
         limits:
@@ -117,8 +125,8 @@ services:
       - "5672:5672"
       - "15672:15672"
     environment:
-      RABBITMQ_DEFAULT_USER: sentinel
-      RABBITMQ_DEFAULT_PASS: sentinel_lab_pass
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-sentinel}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASS:-sentinel_lab_pass}
       RABBITMQ_VM_MEMORY_HIGH_WATERMARK: 0.6
     deploy:
       resources:
