@@ -1,0 +1,136 @@
+# SentinelCTI — 5-Container Lab Architecture (matches NFR-RES-01 <= 2.7 GB RAM budget)
+# Note: When running locally WITHOUT Docker/Postgres/Redis/RabbitMQ/Kafka, the backend
+# automatically uses embedded SQLite (node:sqlite), In-Memory LRU + Sliding Window
+# Rate Limiter, and In-Memory Async Queue with Retry + DLQ.
+
+services:
+  frontend:
+    build:
+      context: ./frontend
+    ports:
+      - "5173:80"
+    depends_on:
+      backend:
+        condition: service_healthy
+    deploy:
+      resources:
+        limits:
+          memory: 128M
+          cpus: '0.5'
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "-", "http://localhost:80/"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+
+  backend:
+    build:
+      context: ./backend
+    ports:
+      - "8080:8080"
+    environment:
+      PORT: 8080
+      NODE_ENV: production
+      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET is required}
+      CORS_ALLOWED_ORIGINS: http://localhost:5173,http://127.0.0.1:5173
+      DB_DRIVER: ${DB_DRIVER:-sqlite}
+      SQLITE_PATH: /app/data/sentinelcti.db
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_DB: ${POSTGRES_DB:-sentinelcti}
+      POSTGRES_USER: ${POSTGRES_USER:-sentinel}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-sentinel_lab_pass}
+      CACHE_DRIVER: ${CACHE_DRIVER:-memory}
+      REDIS_URL: redis://redis:6379
+      BROKER_DRIVER: ${BROKER_DRIVER:-memory}
+      RABBITMQ_URL: amqp://sentinel:sentinel_lab_pass@rabbitmq:5672
+      KAFKA_BROKERS: ${KAFKA_BROKERS:-}
+      CTI_DEFAULT_MODE: ${CTI_DEFAULT_MODE:-MOCK}
+      VIRUSTOTAL_API_KEY: ${VIRUSTOTAL_API_KEY:-}
+      ABUSEIPDB_API_KEY: ${ABUSEIPDB_API_KEY:-}
+      URLHAUS_AUTH_KEY: ${URLHAUS_AUTH_KEY:-}
+      THREATFOX_AUTH_KEY: ${THREATFOX_AUTH_KEY:-}
+      MALWAREBAZAAR_AUTH_KEY: ${MALWAREBAZAAR_AUTH_KEY:-}
+    volumes:
+      - backend_data:/app/data
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    deploy:
+      resources:
+        limits:
+          memory: 1024M
+          cpus: '2.0'
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "-", "http://localhost:8080/api/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+  postgres:
+    image: postgres:16-alpine
+    ports:
+      - "5432:5432"
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-sentinelcti}
+      POSTGRES_USER: ${POSTGRES_USER:-sentinel}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-sentinel_lab_pass}
+    command: ["postgres", "-c", "shared_buffers=128MB"]
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+      - ./db/postgres/V1__init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
+      - ./db/postgres/V2__seed_lab.sql:/docker-entrypoint-initdb.d/02_seed.sql:ro
+    deploy:
+      resources:
+        limits:
+          memory: 768M
+          cpus: '1.0'
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-sentinel} -d ${POSTGRES_DB:-sentinelcti}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    command: ["redis-server", "--maxmemory", "192mb", "--maxmemory-policy", "allkeys-lru"]
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+          cpus: '0.5'
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  rabbitmq:
+    image: rabbitmq:3-management-alpine
+    ports:
+      - "5672:5672"
+      - "15672:15672"
+    environment:
+      RABBITMQ_DEFAULT_USER: sentinel
+      RABBITMQ_DEFAULT_PASS: sentinel_lab_pass
+      RABBITMQ_VM_MEMORY_HIGH_WATERMARK: 0.6
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+          cpus: '1.0'
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+
+volumes:
+  pg_data:
+  backend_data:

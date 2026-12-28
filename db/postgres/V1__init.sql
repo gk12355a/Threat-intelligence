@@ -1,0 +1,276 @@
+-- SentinelCTI — Production PostgreSQL 16 Schema (Flyway V1__init.sql)
+-- Mirrored by embedded SQLite migration in backend/src/db/migrations.ts for zero-infra local dev.
+
+CREATE TABLE IF NOT EXISTS users (
+  id BIGSERIAL PRIMARY KEY,
+  username VARCHAR(60) NOT NULL UNIQUE,
+  email VARCHAR(160) NOT NULL UNIQUE,
+  password_hash VARCHAR(120) NOT NULL,
+  display_name VARCHAR(120) NOT NULL,
+  bio TEXT NOT NULL DEFAULT '',
+  role VARCHAR(20) NOT NULL CHECK (role IN ('USER','ANALYST','ADMIN')) DEFAULT 'USER',
+  is_active BOOLEAN NOT NULL DEFAULT TRUE,
+  is_deleted BOOLEAN NOT NULL DEFAULT FALSE,
+  token_version INTEGER NOT NULL DEFAULT 1,
+  failed_login_attempts INTEGER NOT NULL DEFAULT 0,
+  locked_until TIMESTAMPTZ,
+  last_login_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  deleted_at TIMESTAMPTZ
+);
+
+CREATE TABLE IF NOT EXISTS api_keys (
+  id BIGSERIAL PRIMARY KEY,
+  user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  name VARCHAR(120) NOT NULL,
+  key_prefix VARCHAR(24) NOT NULL,
+  key_hash VARCHAR(64) NOT NULL UNIQUE,
+  is_revoked BOOLEAN NOT NULL DEFAULT FALSE,
+  last_used_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS iocs (
+  id BIGSERIAL PRIMARY KEY,
+  value TEXT NOT NULL,
+  defanged_value TEXT NOT NULL,
+  type VARCHAR(20) NOT NULL CHECK (type IN ('IPV4','IPV6','DOMAIN','URL','MD5','SHA1','SHA256')),
+  risk_score INTEGER,
+  verdict VARCHAR(20) NOT NULL CHECK (verdict IN ('MALICIOUS','SUSPICIOUS','BENIGN','UNKNOWN')) DEFAULT 'UNKNOWN',
+  confidence VARCHAR(10) NOT NULL CHECK (confidence IN ('HIGH','MEDIUM','LOW','NONE')) DEFAULT 'NONE',
+  has_any_verdict BOOLEAN NOT NULL DEFAULT FALSE,
+  summary TEXT NOT NULL DEFAULT '',
+  data_mode VARCHAR(12) NOT NULL DEFAULT 'MOCK',
+  sources_responded INTEGER NOT NULL DEFAULT 0,
+  sources_total INTEGER NOT NULL DEFAULT 5,
+  source_results_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  score_breakdown_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  first_seen TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  last_seen TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (value, type)
+);
+CREATE INDEX IF NOT EXISTS idx_iocs_verdict ON iocs(verdict);
+CREATE INDEX IF NOT EXISTS idx_iocs_type ON iocs(type);
+CREATE INDEX IF NOT EXISTS idx_iocs_risk_score ON iocs(risk_score DESC);
+
+CREATE TABLE IF NOT EXISTS ioc_score_snapshots (
+  id BIGSERIAL PRIMARY KEY,
+  ioc_id BIGINT NOT NULL REFERENCES iocs(id) ON DELETE CASCADE,
+  risk_score INTEGER,
+  verdict VARCHAR(20) NOT NULL,
+  sources_summary TEXT NOT NULL DEFAULT '',
+  breakdown_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  recorded_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS tags (
+  id BIGSERIAL PRIMARY KEY,
+  name VARCHAR(64) NOT NULL UNIQUE
+);
+
+CREATE TABLE IF NOT EXISTS ioc_tags (
+  ioc_id BIGINT NOT NULL REFERENCES iocs(id) ON DELETE CASCADE,
+  tag_id BIGINT NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
+  PRIMARY KEY (ioc_id, tag_id)
+);
+
+CREATE TABLE IF NOT EXISTS entities (
+  id BIGSERIAL PRIMARY KEY,
+  type VARCHAR(20) NOT NULL CHECK (type IN ('MALWARE','CAMPAIGN','ACTOR')),
+  name VARCHAR(120) NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  aliases TEXT NOT NULL DEFAULT '',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (type, name)
+);
+
+CREATE TABLE IF NOT EXISTS mitre_techniques (
+  id VARCHAR(20) PRIMARY KEY,
+  name VARCHAR(160) NOT NULL,
+  tactic VARCHAR(100) NOT NULL,
+  description TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS ioc_mitre (
+  ioc_id BIGINT NOT NULL REFERENCES iocs(id) ON DELETE CASCADE,
+  technique_id VARCHAR(20) NOT NULL REFERENCES mitre_techniques(id) ON DELETE CASCADE,
+  PRIMARY KEY (ioc_id, technique_id)
+);
+
+CREATE TABLE IF NOT EXISTS ioc_relations (
+  id BIGSERIAL PRIMARY KEY,
+  ioc_id BIGINT NOT NULL REFERENCES iocs(id) ON DELETE CASCADE,
+  entity_id BIGINT NOT NULL REFERENCES entities(id) ON DELETE CASCADE,
+  relation_type VARCHAR(40) NOT NULL,
+  confidence VARCHAR(10) NOT NULL DEFAULT 'MEDIUM',
+  source VARCHAR(60) NOT NULL DEFAULT 'Analyst',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (ioc_id, entity_id, relation_type)
+);
+
+CREATE TABLE IF NOT EXISTS lookup_history (
+  id BIGSERIAL PRIMARY KEY,
+  user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  ioc_id BIGINT NOT NULL REFERENCES iocs(id) ON DELETE CASCADE,
+  query_value TEXT NOT NULL,
+  ioc_type VARCHAR(20) NOT NULL,
+  verdict VARCHAR(20) NOT NULL,
+  risk_score INTEGER,
+  cache_hit BOOLEAN NOT NULL DEFAULT FALSE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS bulk_jobs (
+  id BIGSERIAL PRIMARY KEY,
+  user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  filename VARCHAR(255) NOT NULL,
+  status VARCHAR(20) NOT NULL CHECK (status IN ('PENDING','PROCESSING','PARTIAL','COMPLETED','FAILED')) DEFAULT 'PENDING',
+  total_rows INTEGER NOT NULL DEFAULT 0,
+  valid_rows INTEGER NOT NULL DEFAULT 0,
+  duplicate_rows INTEGER NOT NULL DEFAULT 0,
+  invalid_rows INTEGER NOT NULL DEFAULT 0,
+  private_skipped_rows INTEGER NOT NULL DEFAULT 0,
+  processed_count INTEGER NOT NULL DEFAULT 0,
+  failed_count INTEGER NOT NULL DEFAULT 0,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS bulk_job_items (
+  id BIGSERIAL PRIMARY KEY,
+  job_id BIGINT NOT NULL REFERENCES bulk_jobs(id) ON DELETE CASCADE,
+  raw_value TEXT NOT NULL,
+  normalized_value TEXT,
+  defanged_value TEXT,
+  ioc_type VARCHAR(20),
+  note TEXT NOT NULL DEFAULT '',
+  status VARCHAR(20) NOT NULL CHECK (status IN ('PENDING','OK','ERROR','TIMEOUT','SKIPPED')) DEFAULT 'PENDING',
+  ioc_id BIGINT REFERENCES iocs(id) ON DELETE SET NULL,
+  risk_score INTEGER,
+  verdict VARCHAR(20),
+  sources_summary TEXT,
+  error_message TEXT,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS cases (
+  id BIGSERIAL PRIMARY KEY,
+  owner_id BIGINT NOT NULL REFERENCES users(id),
+  title VARCHAR(200) NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  priority VARCHAR(20) NOT NULL CHECK (priority IN ('LOW','MEDIUM','HIGH','CRITICAL')) DEFAULT 'MEDIUM',
+  status VARCHAR(20) NOT NULL CHECK (status IN ('OPEN','INVESTIGATING','CLOSED')) DEFAULT 'OPEN',
+  is_deleted BOOLEAN NOT NULL DEFAULT FALSE,
+  closed_at TIMESTAMPTZ,
+  deleted_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS case_iocs (
+  case_id BIGINT NOT NULL REFERENCES cases(id) ON DELETE CASCADE,
+  ioc_id BIGINT NOT NULL REFERENCES iocs(id) ON DELETE CASCADE,
+  added_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (case_id, ioc_id)
+);
+
+CREATE TABLE IF NOT EXISTS case_notes (
+  id BIGSERIAL PRIMARY KEY,
+  case_id BIGINT NOT NULL REFERENCES cases(id) ON DELETE CASCADE,
+  author_id BIGINT NOT NULL REFERENCES users(id),
+  content TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS watchlist (
+  id BIGSERIAL PRIMARY KEY,
+  user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  ioc_id BIGINT NOT NULL REFERENCES iocs(id) ON DELETE CASCADE,
+  score_delta_threshold INTEGER NOT NULL DEFAULT 20,
+  notify_on_verdict_change BOOLEAN NOT NULL DEFAULT TRUE,
+  last_score INTEGER,
+  last_verdict VARCHAR(20),
+  last_checked_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (user_id, ioc_id)
+);
+
+CREATE TABLE IF NOT EXISTS notifications (
+  id BIGSERIAL PRIMARY KEY,
+  user_id BIGINT REFERENCES users(id) ON DELETE CASCADE, -- NULL = broadcast system alert
+  title VARCHAR(200) NOT NULL,
+  message TEXT NOT NULL,
+  severity VARCHAR(20) NOT NULL DEFAULT 'INFO',
+  ioc_id BIGINT REFERENCES iocs(id) ON DELETE SET NULL,
+  is_read BOOLEAN NOT NULL DEFAULT FALSE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS source_configs (
+  id VARCHAR(30) PRIMARY KEY,
+  display_name VARCHAR(80) NOT NULL,
+  enabled BOOLEAN NOT NULL DEFAULT TRUE,
+  mode VARCHAR(10) NOT NULL CHECK (mode IN ('LIVE','MOCK')) DEFAULT 'MOCK',
+  timeout_ms INTEGER NOT NULL DEFAULT 6000,
+  cache_ttl_sec INTEGER NOT NULL DEFAULT 3600,
+  weight NUMERIC(4,2) NOT NULL DEFAULT 0.20,
+  env_key_name VARCHAR(60) NOT NULL,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS feed_configs (
+  id VARCHAR(40) PRIMARY KEY,
+  name VARCHAR(120) NOT NULL,
+  source_type VARCHAR(40) NOT NULL,
+  enabled BOOLEAN NOT NULL DEFAULT TRUE,
+  cron_expression VARCHAR(64) NOT NULL,
+  last_run_at TIMESTAMPTZ,
+  last_status VARCHAR(20),
+  last_new_count INTEGER NOT NULL DEFAULT 0,
+  next_run_at TIMESTAMPTZ,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS feed_runs (
+  id BIGSERIAL PRIMARY KEY,
+  feed_id VARCHAR(40) NOT NULL REFERENCES feed_configs(id) ON DELETE CASCADE,
+  status VARCHAR(20) NOT NULL CHECK (status IN ('QUEUED','RUNNING','SUCCESS','PARTIAL','FAILED')),
+  new_count INTEGER NOT NULL DEFAULT 0,
+  duplicate_count INTEGER NOT NULL DEFAULT 0,
+  error_count INTEGER NOT NULL DEFAULT 0,
+  duration_ms INTEGER NOT NULL DEFAULT 0,
+  error_summary TEXT,
+  started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  finished_at TIMESTAMPTZ
+);
+
+CREATE TABLE IF NOT EXISTS alert_config (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  webhook_enabled BOOLEAN NOT NULL DEFAULT FALSE,
+  webhook_url TEXT NOT NULL DEFAULT '',
+  webhook_secret TEXT NOT NULL DEFAULT '',
+  telegram_enabled BOOLEAN NOT NULL DEFAULT FALSE,
+  telegram_bot_token TEXT NOT NULL DEFAULT '',
+  telegram_chat_id VARCHAR(120) NOT NULL DEFAULT '',
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS audit_logs (
+  id BIGSERIAL PRIMARY KEY,
+  actor_id BIGINT REFERENCES users(id) ON DELETE SET NULL,
+  actor_username VARCHAR(120) NOT NULL DEFAULT 'system',
+  action VARCHAR(80) NOT NULL,
+  target_type VARCHAR(60) NOT NULL DEFAULT '',
+  target_id VARCHAR(80) NOT NULL DEFAULT '',
+  status VARCHAR(20) NOT NULL CHECK (status IN ('SUCCESS','FAILED')),
+  ip_address VARCHAR(64) NOT NULL DEFAULT '',
+  correlation_id VARCHAR(80) NOT NULL DEFAULT '',
+  details TEXT NOT NULL DEFAULT '',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_audit_logs_created_at ON audit_logs(created_at DESC);
