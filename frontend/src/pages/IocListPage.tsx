@@ -196,14 +196,16 @@ export const IocListPage: React.FC = () => {
               <>
                 <div className="fixed inset-0 z-10" onClick={() => setExportOpen(false)} />
                 <div className="absolute right-0 mt-1.5 z-20 w-56 soc-card bg-panel border-border-strong py-1 shadow-xl">
-                  <button
-                    type="button"
-                    onClick={() => void handleExport('csv')}
-                    className="w-full text-left px-3.5 py-2 text-xs text-slate-200 hover:bg-slate-800 flex items-center justify-between"
-                  >
-                    <span>CSV an toàn (Defanged)</span>
+                  <div className="flex items-center justify-between pr-2 hover:bg-slate-800">
+                    <button
+                      type="button"
+                      onClick={() => void handleExport('csv')}
+                      className="flex-1 text-left px-3.5 py-2 text-xs text-slate-200"
+                    >
+                      CSV an toàn (Defanged)
+                    </button>
                     <GlossaryTooltip termKey="CSV_INJECTION" />
-                  </button>
+                  </div>
                   <button
                     type="button"
                     onClick={() => void handleExport('json')}
@@ -211,14 +213,16 @@ export const IocListPage: React.FC = () => {
                   >
                     JSON chuẩn
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => void handleExport('stix')}
-                    className="w-full text-left px-3.5 py-2 text-xs text-slate-200 hover:bg-slate-800 flex items-center justify-between"
-                  >
-                    <span>STIX 2.1 Bundle</span>
+                  <div className="flex items-center justify-between pr-2 hover:bg-slate-800">
+                    <button
+                      type="button"
+                      onClick={() => void handleExport('stix')}
+                      className="flex-1 text-left px-3.5 py-2 text-xs text-slate-200"
+                    >
+                      STIX 2.1 Bundle
+                    </button>
                     <GlossaryTooltip termKey="STIX" />
-                  </button>
+                  </div>
                 </div>
               </>
             )}

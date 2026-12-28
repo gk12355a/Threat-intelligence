@@ -366,9 +366,9 @@ export const IocDetailPage: React.FC = () => {
     ? ioc.defangedValue || defangValue(ioc.value)
     : ioc.value;
 
-  const isPartial =
-    (ioc.sourceResults || []).some((s) => ['TIMEOUT', 'ERROR', 'RATE_LIMITED'].includes(s.status)) ||
-    ((ioc.sourcesResponded ?? 0) < (ioc.sourcesTotal ?? 5) && (ioc.sourcesTotal ?? 5) > 0);
+  const isPartial = (ioc.sourceResults || []).some((s) =>
+    ['TIMEOUT', 'ERROR', 'RATE_LIMITED'].includes(s.status)
+  );
 
   const historyChartData = snapshots.map((s) => ({
     time: formatDateTime(s.recordedAt || s.checkedAt || s.createdAt),

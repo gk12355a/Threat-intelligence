@@ -138,7 +138,7 @@ export const LoginPage: React.FC = () => {
                 className={`soc-input ${fieldErrors.identifier ? 'border-rose-500/60' : ''}`}
               />
               {fieldErrors.identifier && (
-                <p className="mt-1 text-xs text-rose-400">{fieldErrors.identifier}</p>
+                <p role="alert" className="mt-1 text-xs text-rose-400">{fieldErrors.identifier}</p>
               )}
             </div>
 
@@ -169,7 +169,7 @@ export const LoginPage: React.FC = () => {
                 </button>
               </div>
               {fieldErrors.password && (
-                <p className="mt-1 text-xs text-rose-400">{fieldErrors.password}</p>
+                <p role="alert" className="mt-1 text-xs text-rose-400">{fieldErrors.password}</p>
               )}
             </div>
 
