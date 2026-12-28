@@ -1,7 +1,9 @@
 import express from 'express';
 import cors from 'cors';
+import swaggerUi from 'swagger-ui-express';
 import { AppConfig } from './config/env';
 import { AppContainer, buildContainer } from './container';
+import { OPENAPI_SPEC } from './docs/openapi';
 import { correlationMiddleware } from './middleware/correlation';
 import { globalErrorHandler, notFoundHandler } from './middleware/errorHandler';
 import { createIpRateLimitMiddleware } from './middleware/rateLimit';
@@ -14,45 +16,6 @@ import { createDashboardRouter } from './routes/dashboard';
 import { createEntitiesRouter } from './routes/entities';
 import { createIocsRouter } from './routes/iocs';
 import { createWatchlistRouter } from './routes/watchlist';
-
-const OPENAPI_SPEC = {
-  openapi: '3.0.3',
-  info: {
-    title: 'SentinelCTI REST API',
-    version: '1.0.0',
-    description:
-      'Cyber Threat Intelligence platform API — IOC Lookup, Extraction, Bulk CSV, Threat Graph, Cases, Watchlist, Feeds/DLQ, STIX 2.1, and Admin RBAC.',
-  },
-  servers: [{ url: 'http://localhost:8080/api' }],
-  components: {
-    securitySchemes: {
-      bearerAuth: { type: 'http', scheme: 'bearer', bearerFormat: 'JWT' },
-      apiKeyAuth: { type: 'apiKey', in: 'header', name: 'X-API-Key' },
-    },
-  },
-  paths: {
-    '/health': { get: { summary: 'Health & adapter readiness check' } },
-    '/auth/register': { post: { summary: 'Register USER account' } },
-    '/auth/login': { post: { summary: 'Login with identifier/email and password' } },
-    '/auth/me': { get: { summary: 'Get authenticated profile' } },
-    '/iocs/lookup': { post: { summary: 'Normalize, guard SSRF, query 5 CTI connectors & score IOC' } },
-    '/iocs/extract': { post: { summary: 'Extract & deduplicate IOCs from unstructured text (<=100KB)' } },
-    '/iocs': { get: { summary: 'Search & filter paginated IOC repository' } },
-    '/iocs/{id}/graph': { get: { summary: 'Build Threat Relationship Graph (depth clamped 1..2)' } },
-    '/iocs/{id}/rules': { get: { summary: 'Generate Sigma/YARA/Snort detection rule template' } },
-    '/bulk-jobs': { post: { summary: 'Upload CSV or JSON batch IOC lookup (<=5MB, <=500 rows)' } },
-    '/cases': { get: { summary: 'List investigation cases (ANALYST/ADMIN)' } },
-    '/watchlist': { get: { summary: 'List watched IOCs' } },
-    '/notifications': { get: { summary: 'List personal and broadcast notifications' } },
-    '/dashboard/summary': { get: { summary: 'KPIs, distributions, and trends' } },
-    '/reports/export': { get: { summary: 'Export CSV (formula-safe), JSON, or STIX 2.1 bundle' } },
-    '/admin/users': { get: { summary: 'Manage users (ADMIN)' } },
-    '/admin/sources': { get: { summary: 'Manage CTI source connectors (keys masked)' } },
-    '/admin/feeds': { get: { summary: 'Manage feeds & cron schedules' } },
-    '/admin/queues/status': { get: { summary: 'Inspect async queue & DLQ' } },
-    '/admin/audit-logs': { get: { summary: 'Query immutable security audit logs' } },
-  },
-};
 
 export function createAppFromContainer(container: AppContainer) {
   const {
@@ -131,6 +94,28 @@ export function createAppFromContainer(container: AppContainer) {
   app.get('/api/openapi.json', (_req, res) => {
     res.status(200).json(OPENAPI_SPEC);
   });
+
+  // Route-scoped CSP relaxation ONLY for Swagger UI (/api/docs) — keeps strict CSP on all API routes
+  app.use(
+    '/api/docs',
+    (_req: express.Request, res: express.Response, next: express.NextFunction) => {
+      res.setHeader(
+        'Content-Security-Policy',
+        "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self' http://localhost:8080 http://127.0.0.1:8080 http://localhost:5173 http://127.0.0.1:5173; frame-ancestors 'none'; base-uri 'self'"
+      );
+      next();
+    },
+    swaggerUi.serve,
+    swaggerUi.setup(OPENAPI_SPEC, {
+      customSiteTitle: 'SentinelCTI — Swagger API Docs',
+      swaggerOptions: {
+        persistAuthorization: true,
+        docExpansion: 'list',
+        filter: true,
+        displayRequestDuration: true,
+      },
+    })
+  );
 
   // Mount REST API routes
   app.use('/api', createAuthRouter(db, config, requireAuth));
