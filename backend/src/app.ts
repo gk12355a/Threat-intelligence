@@ -1,18 +1,11 @@
 import express from 'express';
 import cors from 'cors';
-import { AppConfig, loadConfig } from './config/env';
-import { createBrokerAdapter } from './adapters/broker';
-import { createCacheAdapter } from './adapters/cache';
-import { SlidingWindowRateLimiter } from './adapters/rateLimiter';
-import { runMigrations } from './db/migrations';
-import { seedDatabase } from './db/seed';
-import { SqliteDbClient } from './db/sqlite';
-import { createAuthMiddleware } from './middleware/auth';
+import { AppConfig } from './config/env';
+import { AppContainer, buildContainer } from './container';
 import { correlationMiddleware } from './middleware/correlation';
 import { globalErrorHandler, notFoundHandler } from './middleware/errorHandler';
 import { createIpRateLimitMiddleware } from './middleware/rateLimit';
 import { securityHeadersMiddleware } from './middleware/securityHeaders';
-import { setLogLevel } from './security/logger';
 import { createAdminRouter } from './routes/admin';
 import { createAuthRouter } from './routes/auth';
 import { createBulkJobsRouter } from './routes/bulkJobs';
@@ -21,10 +14,6 @@ import { createDashboardRouter } from './routes/dashboard';
 import { createEntitiesRouter } from './routes/entities';
 import { createIocsRouter } from './routes/iocs';
 import { createWatchlistRouter } from './routes/watchlist';
-import { BulkService } from './services/bulkService';
-import { FeedService } from './services/feedService';
-import { IocService } from './services/iocService';
-import { WatchlistService } from './services/watchlistService';
 
 const OPENAPI_SPEC = {
   openapi: '3.0.3',
@@ -65,31 +54,23 @@ const OPENAPI_SPEC = {
   },
 };
 
-export function createApp(configOverrides: Partial<AppConfig> = {}) {
-  const config = loadConfig(configOverrides);
-  setLogLevel(config.logLevel);
-
-  const db = new SqliteDbClient(config.sqlitePath);
-  runMigrations(db);
-  seedDatabase(db);
-
-  const cache = createCacheAdapter({
-    driver: config.cacheDriver,
-    redisUrl: config.redisUrl,
-  });
-  const broker = createBrokerAdapter({
-    driver: config.brokerDriver,
-    rabbitmqUrl: config.rabbitmqUrl,
-    kafkaBrokers: config.kafkaBrokers,
-  });
-  const limiter = new SlidingWindowRateLimiter();
-
-  const iocService = new IocService(db, cache, config);
-  const bulkService = new BulkService(db, iocService, broker);
-  const feedService = new FeedService(db, iocService, broker);
-  const watchlistService = new WatchlistService(db);
-
-  const requireAuth = createAuthMiddleware(db, config);
+export function createAppFromContainer(container: AppContainer) {
+  const {
+    config,
+    db,
+    cache,
+    broker,
+    limiter,
+    iocRepository,
+    reportExportRegistry,
+    ruleGeneratorRegistry,
+    iocService,
+    bulkService,
+    feedService,
+    watchlistService,
+    adminService,
+    requireAuth,
+  } = container;
 
   const app = express();
   app.disable('x-powered-by');
@@ -113,7 +94,13 @@ export function createApp(configOverrides: Partial<AppConfig> = {}) {
       credentials: true,
       methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
       allowedHeaders: ['Content-Type', 'Authorization', 'X-API-Key', 'X-Correlation-Id'],
-      exposedHeaders: ['X-Correlation-Id', 'Retry-After', 'Content-Disposition', 'X-RateLimit-Limit', 'X-RateLimit-Remaining'],
+      exposedHeaders: [
+        'X-Correlation-Id',
+        'Retry-After',
+        'Content-Disposition',
+        'X-RateLimit-Limit',
+        'X-RateLimit-Remaining',
+      ],
     })
   );
 
@@ -147,13 +134,16 @@ export function createApp(configOverrides: Partial<AppConfig> = {}) {
 
   // Mount REST API routes
   app.use('/api', createAuthRouter(db, config, requireAuth));
-  app.use('/api', createIocsRouter(db, iocService, requireAuth, limiter, config));
+  app.use(
+    '/api',
+    createIocsRouter(db, iocService, requireAuth, limiter, config, ruleGeneratorRegistry)
+  );
   app.use('/api', createEntitiesRouter(db, iocService, requireAuth));
   app.use('/api', createBulkJobsRouter(bulkService, requireAuth));
-  app.use('/api', createCasesRouter(db, iocService, requireAuth));
+  app.use('/api', createCasesRouter(db, iocService, requireAuth, ruleGeneratorRegistry));
   app.use('/api', createWatchlistRouter(db, watchlistService, requireAuth));
-  app.use('/api', createDashboardRouter(db, iocService, requireAuth));
-  app.use('/api', createAdminRouter(db, config, broker, feedService, requireAuth));
+  app.use('/api', createDashboardRouter(db, iocService, reportExportRegistry, requireAuth));
+  app.use('/api', createAdminRouter(adminService, db, broker, feedService, requireAuth));
 
   // 404 & Global Exception Handler (no stack leaks)
   app.use(notFoundHandler);
@@ -166,9 +156,17 @@ export function createApp(configOverrides: Partial<AppConfig> = {}) {
     cache,
     broker,
     limiter,
+    iocRepository,
+    reportExportRegistry,
+    ruleGeneratorRegistry,
     iocService,
     bulkService,
     feedService,
     watchlistService,
+    adminService,
   };
+}
+
+export function createApp(configOverrides: Partial<AppConfig> = {}) {
+  return createAppFromContainer(buildContainer(configOverrides));
 }

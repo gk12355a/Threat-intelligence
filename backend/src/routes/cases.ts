@@ -5,7 +5,10 @@ import { requireRole } from '../middleware/auth';
 import { logAudit } from '../security/audit';
 import { sanitizePlainText } from '../security/sanitizer';
 import { IocRow, IocService } from '../services/iocService';
-import { generateDetectionRule, RuleFormat } from '../services/ruleGenerator';
+import {
+  defaultRuleGeneratorRegistry,
+  RuleGeneratorRegistry,
+} from '../services/ruleGenerator';
 import { AppError, buildPageResponse, parsePositiveInt } from '../utils/errors';
 
 const createCaseSchema = z.object({
@@ -91,7 +94,8 @@ function toNoteDto(n: CaseNoteRow) {
 export function createCasesRouter(
   db: DbClient,
   iocService: IocService,
-  requireAuth: RequestHandler
+  requireAuth: RequestHandler,
+  ruleRegistry: RuleGeneratorRegistry = defaultRuleGeneratorRegistry
 ): Router {
   const router = Router();
   const guard = [requireAuth, requireRole('ANALYST', 'ADMIN')];
@@ -99,12 +103,24 @@ export function createCasesRouter(
   const getCaseOrThrow = (caseId: number): CaseRow => {
     const row = db.get<CaseRow>(
       `SELECT c.*, u.username AS owner_username, u.display_name AS owner_display_name,
-              (SELECT COUNT(*) FROM case_iocs ci WHERE ci.case_id = c.id) AS ioc_count,
-              (SELECT COUNT(*) FROM case_notes cn WHERE cn.case_id = c.id) AS note_count
+              COALESCE(ci.ioc_count, 0) AS ioc_count,
+              COALESCE(cn.note_count, 0) AS note_count
        FROM cases c
        INNER JOIN users u ON u.id = c.owner_id
+       LEFT JOIN (
+         SELECT case_id, COUNT(*) AS ioc_count
+         FROM case_iocs
+         WHERE case_id = ?
+         GROUP BY case_id
+       ) ci ON ci.case_id = c.id
+       LEFT JOIN (
+         SELECT case_id, COUNT(*) AS note_count
+         FROM case_notes
+         WHERE case_id = ?
+         GROUP BY case_id
+       ) cn ON cn.case_id = c.id
        WHERE c.id = ? AND c.is_deleted = 0`,
-      [caseId]
+      [caseId, caseId, caseId]
     );
     if (!row) {
       throw new AppError(404, 'CASE_NOT_FOUND', `Không tìm thấy case #${caseId}.`);
@@ -149,10 +165,20 @@ export function createCasesRouter(
       const total = db.get<{ cnt: number }>(`SELECT COUNT(*) AS cnt FROM cases c WHERE ${whereSql}`, args)?.cnt ?? 0;
       const rows = db.all<CaseRow>(
         `SELECT c.*, u.username AS owner_username, u.display_name AS owner_display_name,
-                (SELECT COUNT(*) FROM case_iocs ci WHERE ci.case_id = c.id) AS ioc_count,
-                (SELECT COUNT(*) FROM case_notes cn WHERE cn.case_id = c.id) AS note_count
+                COALESCE(ci.ioc_count, 0) AS ioc_count,
+                COALESCE(cn.note_count, 0) AS note_count
          FROM cases c
          INNER JOIN users u ON u.id = c.owner_id
+         LEFT JOIN (
+           SELECT case_id, COUNT(*) AS ioc_count
+           FROM case_iocs
+           GROUP BY case_id
+         ) ci ON ci.case_id = c.id
+         LEFT JOIN (
+           SELECT case_id, COUNT(*) AS note_count
+           FROM case_notes
+           GROUP BY case_id
+         ) cn ON cn.case_id = c.id
          WHERE ${whereSql}
          ORDER BY c.updated_at DESC, c.id DESC
          LIMIT ? OFFSET ?`,
@@ -218,7 +244,7 @@ export function createCasesRouter(
       );
       res.status(200).json({
         ...toCaseDto(row),
-        iocs: iocRows.map((r) => iocService.toSummary(r)),
+        iocs: iocService.toSummaries(iocRows),
         notes: noteRows.map(toNoteDto),
       });
     } catch (err) {
@@ -409,10 +435,8 @@ export function createCasesRouter(
     try {
       const id = parsePositiveInt(req.params.id, 0, 1, 1_000_000_000);
       const caseRow = getCaseOrThrow(id);
-      const fmt = String(req.query.type ?? 'sigma').toLowerCase() as RuleFormat;
-      if (!['sigma', 'yara', 'snort'].includes(fmt)) {
-        throw new AppError(400, 'INVALID_RULE_TYPE', 'Chỉ hỗ trợ type=sigma|yara|snort.');
-      }
+      const fmt = String(req.query.type ?? 'sigma').toLowerCase();
+      ruleRegistry.get(fmt);
       const iocRows = db.all<IocRow>(
         `SELECT i.* FROM iocs i
          INNER JOIN case_iocs ci ON ci.ioc_id = i.id
@@ -426,7 +450,7 @@ export function createCasesRouter(
          WHERE ci.case_id = ?`,
         [id]
       );
-      const generated = generateDetectionRule(
+      const generated = ruleRegistry.generate(
         fmt,
         caseRow.title,
         iocRows.map((r) => ({

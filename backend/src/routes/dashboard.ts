@@ -1,14 +1,14 @@
 import { Router, RequestHandler } from 'express';
-import { DbClient } from '../db/types';
+import { QueryExecutor } from '../db/types';
 import { logAudit } from '../security/audit';
-import { buildCsvDocument } from '../security/csvSafeWriter';
 import { IocRow, IocService } from '../services/iocService';
-import { buildStix21Bundle, StixIocInput } from '../services/stixExporter';
+import { ReportExportItem, ReportExportRegistry } from '../services/reportExportService';
 import { AppError, buildPageResponse, parsePositiveInt } from '../utils/errors';
 
 export function createDashboardRouter(
-  db: DbClient,
+  db: QueryExecutor,
   iocService: IocService,
+  exportRegistry: ReportExportRegistry,
   requireAuth: RequestHandler
 ): Router {
   const router = Router();
@@ -19,7 +19,31 @@ export function createDashboardRouter(
       const days = daysParam === 30 ? 30 : 7;
       const sinceIso = new Date(Date.now() - days * 24 * 60 * 60 * 1000).toISOString();
 
-      const totalIocs = db.get<{ cnt: number }>('SELECT COUNT(*) AS cnt FROM iocs')?.cnt ?? 0;
+      const kpiRow = db.get<{
+        totalIocs: number;
+        openCases: number;
+        activeWatchlist: number;
+        unreadNotifications: number;
+        totalLookups: number;
+        activeFeeds: number;
+      }>(
+        `SELECT
+           (SELECT COUNT(*) FROM iocs) AS totalIocs,
+           (SELECT COUNT(*) FROM cases WHERE is_deleted = 0 AND status != 'CLOSED') AS openCases,
+           (SELECT COUNT(*) FROM watchlist WHERE user_id = ?) AS activeWatchlist,
+           (SELECT COUNT(*) FROM notifications WHERE (user_id = ? OR user_id IS NULL) AND is_read = 0) AS unreadNotifications,
+           (SELECT COUNT(*) FROM lookup_history WHERE created_at >= ?) AS totalLookups,
+           (SELECT COUNT(*) FROM feed_configs WHERE enabled = 1) AS activeFeeds`,
+        [req.user!.id, req.user!.id, sinceIso]
+      );
+
+      const totalIocs = Number(kpiRow?.totalIocs ?? 0);
+      const openCases = Number(kpiRow?.openCases ?? 0);
+      const activeWatchlist = Number(kpiRow?.activeWatchlist ?? 0);
+      const unreadNotifications = Number(kpiRow?.unreadNotifications ?? 0);
+      const totalLookups = Number(kpiRow?.totalLookups ?? 0);
+      const activeFeeds = Number(kpiRow?.activeFeeds ?? 0);
+
       const verdictRows = db.all<{ verdict: string; cnt: number }>(
         'SELECT verdict, COUNT(*) AS cnt FROM iocs GROUP BY verdict'
       );
@@ -35,28 +59,14 @@ export function createDashboardRouter(
         'SELECT type, COUNT(*) AS cnt FROM iocs GROUP BY type ORDER BY cnt DESC'
       );
 
-      const openCases =
-        db.get<{ cnt: number }>(
-          "SELECT COUNT(*) AS cnt FROM cases WHERE is_deleted = 0 AND status != 'CLOSED'"
-        )?.cnt ?? 0;
-      const activeWatchlist =
-        db.get<{ cnt: number }>('SELECT COUNT(*) AS cnt FROM watchlist WHERE user_id = ?', [
-          req.user!.id,
-        ])?.cnt ?? 0;
-      const unreadNotifications =
-        db.get<{ cnt: number }>(
-          'SELECT COUNT(*) AS cnt FROM notifications WHERE (user_id = ? OR user_id IS NULL) AND is_read = 0',
-          [req.user!.id]
-        )?.cnt ?? 0;
-      const totalLookups =
-        db.get<{ cnt: number }>('SELECT COUNT(*) AS cnt FROM lookup_history WHERE created_at >= ?', [
-          sinceIso,
-        ])?.cnt ?? 0;
-      const activeFeeds =
-        db.get<{ cnt: number }>('SELECT COUNT(*) AS cnt FROM feed_configs WHERE enabled = 1')?.cnt ?? 0;
-
       // Daily trend series
-      const trendRows = db.all<{ day: string; total: number; malicious: number; suspicious: number; benign: number }>(
+      const trendRows = db.all<{
+        day: string;
+        total: number;
+        malicious: number;
+        suspicious: number;
+        benign: number;
+      }>(
         `SELECT
            SUBSTR(created_at, 1, 10) AS day,
            COUNT(*) AS total,
@@ -89,30 +99,27 @@ export function createDashboardRouter(
          LIMIT 6`
       );
 
-      const allIocResults = db.all<{ source_results_json: string }>(
-        'SELECT source_results_json FROM iocs'
-      );
-      const sourceCounts: Record<string, number> = {};
-      for (const row of allIocResults) {
-        try {
-          const parsed = JSON.parse(row.source_results_json) as { source?: string; status?: string }[];
-          for (const sr of parsed) {
-            if (sr.source && sr.status === 'OK') {
-              sourceCounts[sr.source] = (sourceCounts[sr.source] ?? 0) + 1;
-            }
-          }
-        } catch {
-          // ignore malformed historical json
-        }
-      }
-      const topSources = Object.entries(sourceCounts)
-        .map(([source, count]) => ({ source, name: source, count }))
-        .sort((a, b) => b.count - a.count)
-        .slice(0, 5);
+      // Aggregate successful source hits inside SQLite (PostgreSQL equivalent: jsonb_array_elements)
+      const topSources = db
+        .all<{ source: string; name: string; count: number }>(
+          `SELECT
+             json_extract(j.value, '$.source') AS source,
+             json_extract(j.value, '$.source') AS name,
+             COUNT(*) AS count
+           FROM iocs i,
+                json_each(CASE WHEN json_valid(i.source_results_json) THEN i.source_results_json ELSE '[]' END) j
+           WHERE json_extract(j.value, '$.status') = 'OK'
+             AND json_extract(j.value, '$.source') IS NOT NULL
+           GROUP BY source
+           ORDER BY count DESC, source ASC
+           LIMIT 5`
+        )
+        .map((r) => ({ source: r.source, name: r.name, count: Number(r.count) }));
 
       const recentIocRows = db.all<IocRow>(
         'SELECT * FROM iocs ORDER BY COALESCE(risk_score, -1) DESC, updated_at DESC, id DESC LIMIT 6'
       );
+      const recentSummaries = iocService.toSummaries(recentIocRows);
 
       const recentLookups = db.all(
         `SELECT h.id, h.ioc_id AS iocId, h.query_value AS queryValue, i.defanged_value AS defangedValue,
@@ -126,10 +133,12 @@ export function createDashboardRouter(
         [req.user!.id]
       );
 
-      const sourceHealth = db.all(
-        `SELECT id, display_name AS displayName, enabled, mode, timeout_ms AS timeoutMs, cache_ttl_sec AS cacheTtlSec
-         FROM source_configs ORDER BY id ASC`
-      ).map((s: any) => ({ ...s, enabled: s.enabled === 1 }));
+      const sourceHealth = db
+        .all(
+          `SELECT id, display_name AS displayName, enabled, mode, timeout_ms AS timeoutMs, cache_ttl_sec AS cacheTtlSec
+           FROM source_configs ORDER BY id ASC`
+        )
+        .map((s: any) => ({ ...s, enabled: s.enabled === 1 }));
 
       res.status(200).json({
         days,
@@ -146,8 +155,15 @@ export function createDashboardRouter(
           totalLookups,
           activeFeeds,
         },
-        verdictDistribution: Object.entries(verdictMap).map(([verdict, count]) => ({ verdict, count })),
-        typeDistribution: typeRows.map((r) => ({ type: r.type, name: r.type, count: Number(r.cnt) })),
+        verdictDistribution: Object.entries(verdictMap).map(([verdict, count]) => ({
+          verdict,
+          count,
+        })),
+        typeDistribution: typeRows.map((r) => ({
+          type: r.type,
+          name: r.type,
+          count: Number(r.cnt),
+        })),
         trendSeries: trendRows.map((r) => ({
           day: r.day,
           date: r.day,
@@ -165,8 +181,8 @@ export function createDashboardRouter(
         topSources,
         topMalware,
         topTags,
-        recentIocs: recentIocRows.map((r) => iocService.toSummary(r)),
-        recentHighRisk: recentIocRows.map((r) => iocService.toSummary(r)),
+        recentIocs: recentSummaries,
+        recentHighRisk: recentSummaries,
         recentLookups: recentLookups.map((l: any) => ({ ...l, cacheHit: l.cacheHit === 1 })),
         sourceHealth,
       });
@@ -264,13 +280,11 @@ export function createDashboardRouter(
     res.status(200).json({ deleted: result.changes });
   });
 
-  // Reports Export (CSV / JSON / STIX 2.1)
+  // Reports Export (OCP Strategy Registry + batched O(1) loaders)
   router.get('/reports/export', requireAuth, (req, res, next) => {
     try {
       const format = String(req.query.format ?? 'csv').toLowerCase();
-      if (!['csv', 'json', 'stix'].includes(format)) {
-        throw new AppError(400, 'INVALID_FORMAT', 'Chỉ hỗ trợ format=csv|json|stix.');
-      }
+      const strategy = exportRegistry.get(format);
 
       const where: string[] = ['1=1'];
       const args: unknown[] = [];
@@ -301,80 +315,64 @@ export function createDashboardRouter(
         args
       );
 
+      const iocIds = rows.map((r) => r.id);
+      const tagsMap = iocService.loadTagsByIocIds(iocIds);
+      const mitreMap = iocService.loadMitreByIocIds(iocIds);
+      const relationsMap = iocService.loadRelationsByIocIds(iocIds);
+
+      const items: ReportExportItem[] = rows.map((row) => ({
+        row,
+        summary: {
+          id: row.id,
+          value: row.value,
+          defangedValue: row.defanged_value,
+          type: row.type,
+          riskScore:
+            row.risk_score === null || row.risk_score === undefined
+              ? null
+              : Number(row.risk_score),
+          verdict: row.verdict,
+          confidence: row.confidence,
+          hasAnyVerdict: row.has_any_verdict === 1,
+          summary: row.summary,
+          dataMode: row.data_mode,
+          sourcesResponded: row.sources_responded,
+          sourcesTotal: row.sources_total,
+          firstSeen: row.first_seen,
+          lastSeen: row.last_seen,
+          updatedAt: row.updated_at,
+          tags: tagsMap.get(row.id) ?? [],
+        },
+        mitre: mitreMap.get(row.id) ?? [],
+        relations: relationsMap.get(row.id) ?? [],
+      }));
+
       logAudit(db, {
         actorId: req.user!.id,
         actorUsername: req.user!.username,
         action: 'REPORT_EXPORT',
         targetType: 'REPORT',
-        targetId: format,
+        targetId: strategy.format,
         status: 'SUCCESS',
         ipAddress: req.ip,
         correlationId: req.correlationId,
-        details: { format, rowCount: rows.length, caseId: Number.isFinite(caseIdRaw) ? caseIdRaw : undefined },
+        details: {
+          format: strategy.format,
+          rowCount: rows.length,
+          caseId: Number.isFinite(caseIdRaw) ? caseIdRaw : undefined,
+        },
       });
 
-      const stamp = new Date().toISOString().slice(0, 10);
+      const generatedAt = new Date().toISOString();
+      const exported = strategy.export(items, {
+        generatedAt,
+        dateStamp: generatedAt.slice(0, 10),
+        caseId: Number.isFinite(caseIdRaw) ? caseIdRaw : undefined,
+      });
 
-      if (format === 'csv') {
-        const csv = buildCsvDocument(
-          ['id', 'defanged_value', 'type', 'verdict', 'risk_score', 'confidence', 'sources', 'tags', 'mitre', 'first_seen', 'last_seen', 'summary'],
-          rows.map((r) => [
-            r.id,
-            r.defanged_value,
-            r.type,
-            r.verdict,
-            r.risk_score ?? '',
-            r.confidence,
-            `${r.sources_responded}/${r.sources_total}`,
-            iocService.getTags(r.id).map((t) => t.name).join('; '),
-            iocService.getMitre(r.id).map((m) => m.id).join('; '),
-            r.first_seen,
-            r.last_seen,
-            r.summary,
-          ])
-        );
-        res.setHeader('Content-Type', 'text/csv; charset=utf-8');
-        res.setHeader('Content-Disposition', `attachment; filename="sentinelcti-report-${stamp}.csv"`);
-        res.status(200).send(csv);
-        return;
-      }
-
-      if (format === 'json') {
-        const payload = {
-          generatedAt: new Date().toISOString(),
-          service: 'SentinelCTI',
-          count: rows.length,
-          items: rows.map((r) => ({
-            ...iocService.toSummary(r),
-            mitreTechniques: iocService.getMitre(r.id),
-            relations: iocService.getRelations(r.id),
-          })),
-        };
-        res.setHeader('Content-Type', 'application/json; charset=utf-8');
-        res.setHeader('Content-Disposition', `attachment; filename="sentinelcti-report-${stamp}.json"`);
-        res.status(200).send(JSON.stringify(payload, null, 2));
-        return;
-      }
-
-      // STIX 2.1 bundle
-      const stixInputs: StixIocInput[] = rows.map((r) => ({
-        id: r.id,
-        value: r.value,
-        defangedValue: r.defanged_value,
-        type: r.type,
-        riskScore: r.risk_score,
-        verdict: r.verdict,
-        confidence: r.confidence,
-        firstSeen: r.first_seen,
-        lastSeen: r.last_seen,
-        tags: iocService.getTags(r.id).map((t) => t.name),
-        mitre: iocService.getMitre(r.id),
-        relations: iocService.getRelations(r.id),
-      }));
-      const bundle = buildStix21Bundle(stixInputs);
-      res.setHeader('Content-Type', 'application/stix+json; charset=utf-8');
-      res.setHeader('Content-Disposition', `attachment; filename="sentinelcti-stix21-${stamp}.json"`);
-      res.status(200).send(JSON.stringify(bundle, null, 2));
+      res.setHeader('Content-Type', exported.contentType);
+      res.setHeader('Content-Disposition', `attachment; filename="${exported.filename}"`);
+      res.status(200).send(exported.body);
     } catch (err) {
       next(err);
     }

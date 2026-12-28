@@ -7,8 +7,11 @@ import { createUserRateLimitMiddleware } from '../middleware/rateLimit';
 import { logAudit } from '../security/audit';
 import { extractIocsFromText } from '../security/iocExtractor';
 import { IocService } from '../services/iocService';
-import { generateDetectionRule, RuleFormat } from '../services/ruleGenerator';
-import { AppError, parsePositiveInt } from '../utils/errors';
+import {
+  defaultRuleGeneratorRegistry,
+  RuleGeneratorRegistry,
+} from '../services/ruleGenerator';
+import { parsePositiveInt } from '../utils/errors';
 
 const lookupSchema = z.object({
   value: z.string().trim().min(1, 'Vui lòng nhập giá trị IOC cần tra cứu.').max(2048),
@@ -39,7 +42,8 @@ export function createIocsRouter(
   iocService: IocService,
   requireAuth: RequestHandler,
   limiter: SlidingWindowRateLimiter,
-  config: AppConfig
+  config: AppConfig,
+  ruleRegistry: RuleGeneratorRegistry = defaultRuleGeneratorRegistry
 ): Router {
   const router = Router();
   const lookupRateLimit = createUserRateLimitMiddleware(
@@ -207,12 +211,10 @@ export function createIocsRouter(
   router.get('/iocs/:id/rules', requireAuth, (req, res, next) => {
     try {
       const id = parsePositiveInt(req.params.id, 0, 1, 1_000_000_000);
-      const fmt = String(req.query.type ?? 'sigma').toLowerCase() as RuleFormat;
-      if (!['sigma', 'yara', 'snort'].includes(fmt)) {
-        throw new AppError(400, 'INVALID_RULE_TYPE', 'Chỉ hỗ trợ type=sigma|yara|snort.');
-      }
+      const fmt = String(req.query.type ?? 'sigma').toLowerCase();
+      ruleRegistry.get(fmt);
       const detail = iocService.getById(id, req.user!.id);
-      const generated = generateDetectionRule(
+      const generated = ruleRegistry.generate(
         fmt,
         detail.defangedValue,
         [

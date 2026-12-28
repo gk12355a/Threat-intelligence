@@ -1,54 +1,20 @@
 import { AppConfig } from '../config/env';
 import { CacheAdapter } from '../adapters/cache';
-import { DbClient } from '../db/types';
+import {
+  IocQueryParams,
+  IocRepository,
+  IocRow,
+  MitreDto,
+  RelationDto,
+  TagDto,
+} from '../repositories/iocRepository';
 import { IocType, normalizeIoc } from '../security/iocNormalizer';
 import { sanitizeTagName } from '../security/sanitizer';
 import { AppError, buildPageResponse } from '../utils/errors';
 import { queryAllSources, SourceConfigRow } from './connectors';
 import { computeRiskScore, ScoreBreakdownItem, SourceResult } from './riskScoring';
 
-export interface IocRow {
-  id: number;
-  value: string;
-  defanged_value: string;
-  type: IocType;
-  risk_score: number | null;
-  verdict: string;
-  confidence: string;
-  has_any_verdict: number;
-  summary: string;
-  data_mode: string;
-  sources_responded: number;
-  sources_total: number;
-  source_results_json: string;
-  score_breakdown_json: string;
-  first_seen: string;
-  last_seen: string;
-  created_at: string;
-  updated_at: string;
-}
-
-export interface TagDto {
-  id: number;
-  name: string;
-}
-
-export interface MitreDto {
-  id: string;
-  name: string;
-  tactic: string;
-  description: string;
-}
-
-export interface RelationDto {
-  id: number;
-  entityId: number;
-  entityName: string;
-  entityType: 'MALWARE' | 'CAMPAIGN' | 'ACTOR';
-  relationType: string;
-  confidence: string;
-  source: string;
-}
+export type { IocQueryParams, IocRow, MitreDto, RelationDto, TagDto };
 
 export interface IocSummaryDto {
   id: number;
@@ -78,28 +44,6 @@ export interface IocDetailDto extends IocSummaryDto {
   isWatched: boolean;
 }
 
-export interface IocQueryParams {
-  page: number;
-  size: number;
-  sort?: string;
-  q?: string;
-  type?: string;
-  verdict?: string;
-  tag?: string;
-  entityId?: number;
-  mitre?: string;
-  source?: string;
-  from?: string;
-  to?: string;
-}
-
-const SORT_ALLOWLIST: Record<string, string> = {
-  updated_desc: 'i.updated_at DESC, i.id DESC',
-  score_desc: 'COALESCE(i.risk_score, -1) DESC, i.updated_at DESC',
-  score_asc: 'CASE WHEN i.risk_score IS NULL THEN 1 ELSE 0 END ASC, i.risk_score ASC, i.updated_at DESC',
-  created_desc: 'i.created_at DESC, i.id DESC',
-};
-
 function safeParseJson<T>(raw: string, fallback: T): T {
   try {
     return JSON.parse(raw) as T;
@@ -110,56 +54,47 @@ function safeParseJson<T>(raw: string, fallback: T): T {
 
 export class IocService {
   constructor(
-    private readonly db: DbClient,
+    private readonly repo: IocRepository,
     private readonly cache: CacheAdapter,
     private readonly config: AppConfig
   ) {}
 
   getSources(): SourceConfigRow[] {
-    return this.db.all<SourceConfigRow>('SELECT * FROM source_configs ORDER BY id ASC');
+    return this.repo.getSources();
   }
 
   getTags(iocId: number): TagDto[] {
-    return this.db.all<TagDto>(
-      `SELECT t.id, t.name
-       FROM tags t
-       INNER JOIN ioc_tags it ON it.tag_id = t.id
-       WHERE it.ioc_id = ?
-       ORDER BY t.name ASC`,
-      [iocId]
-    );
+    return this.repo.getTags(iocId);
   }
 
   getMitre(iocId: number): MitreDto[] {
-    return this.db.all<MitreDto>(
-      `SELECT m.id, m.name, m.tactic, m.description
-       FROM mitre_techniques m
-       INNER JOIN ioc_mitre im ON im.technique_id = m.id
-       WHERE im.ioc_id = ?
-       ORDER BY m.id ASC`,
-      [iocId]
-    );
+    return this.repo.getMitre(iocId);
   }
 
   getRelations(iocId: number): RelationDto[] {
-    return this.db.all<RelationDto>(
-      `SELECT r.id, r.entity_id AS entityId, e.name AS entityName, e.type AS entityType,
-              r.relation_type AS relationType, r.confidence, r.source
-       FROM ioc_relations r
-       INNER JOIN entities e ON e.id = r.entity_id
-       WHERE r.ioc_id = ?
-       ORDER BY r.id ASC`,
-      [iocId]
-    );
+    return this.repo.getRelations(iocId);
   }
 
-  toSummary(row: IocRow): IocSummaryDto {
+  loadTagsByIocIds(ids: number[]): Map<number, TagDto[]> {
+    return this.repo.loadTagsByIocIds(ids);
+  }
+
+  loadMitreByIocIds(ids: number[]): Map<number, MitreDto[]> {
+    return this.repo.loadMitreByIocIds(ids);
+  }
+
+  loadRelationsByIocIds(ids: number[]): Map<number, RelationDto[]> {
+    return this.repo.loadRelationsByIocIds(ids);
+  }
+
+  private mapSummaryRow(row: IocRow, tags: TagDto[]): IocSummaryDto {
     return {
       id: row.id,
       value: row.value,
       defangedValue: row.defanged_value,
       type: row.type,
-      riskScore: row.risk_score === null || row.risk_score === undefined ? null : Number(row.risk_score),
+      riskScore:
+        row.risk_score === null || row.risk_score === undefined ? null : Number(row.risk_score),
       verdict: row.verdict,
       confidence: row.confidence,
       hasAnyVerdict: row.has_any_verdict === 1,
@@ -170,27 +105,33 @@ export class IocService {
       firstSeen: row.first_seen,
       lastSeen: row.last_seen,
       updatedAt: row.updated_at,
-      tags: this.getTags(row.id),
+      tags,
     };
   }
 
+  toSummary(row: IocRow): IocSummaryDto {
+    return this.mapSummaryRow(row, this.repo.getTags(row.id));
+  }
+
+  toSummaries(rows: IocRow[]): IocSummaryDto[] {
+    if (rows.length === 0) return [];
+    const tagsMap = this.repo.loadTagsByIocIds(rows.map((r) => r.id));
+    return rows.map((row) => this.mapSummaryRow(row, tagsMap.get(row.id) ?? []));
+  }
+
   getById(iocId: number, userId?: number, cacheHit = false): IocDetailDto {
-    const row = this.db.get<IocRow>('SELECT * FROM iocs WHERE id = ?', [iocId]);
+    const row = this.repo.findById(iocId);
     if (!row) {
       throw new AppError(404, 'IOC_NOT_FOUND', `Không tìm thấy IOC #${iocId}.`);
     }
-    const isWatched = userId
-      ? Boolean(
-          this.db.get('SELECT 1 FROM watchlist WHERE user_id = ? AND ioc_id = ?', [userId, iocId])
-        )
-      : false;
+    const isWatched = userId ? this.repo.isWatched(userId, iocId) : false;
     return {
       ...this.toSummary(row),
       cacheHit,
       sourceResults: safeParseJson<SourceResult[]>(row.source_results_json, []),
       scoreBreakdown: safeParseJson<ScoreBreakdownItem[]>(row.score_breakdown_json, []),
-      mitreTechniques: this.getMitre(row.id),
-      relations: this.getRelations(row.id),
+      mitreTechniques: this.repo.getMitre(row.id),
+      relations: this.repo.getRelations(row.id),
       isWatched,
     };
   }
@@ -209,7 +150,7 @@ export class IocService {
     if (!refresh) {
       const cached = this.cache.get<{ iocId: number }>(cacheKey);
       if (cached) {
-        const exists = this.db.get<IocRow>('SELECT * FROM iocs WHERE id = ?', [cached.iocId]);
+        const exists = this.repo.findById(cached.iocId);
         if (exists) {
           cacheHit = true;
           iocId = exists.id;
@@ -218,7 +159,7 @@ export class IocService {
     }
 
     if (!cacheHit) {
-      const sources = this.getSources();
+      const sources = this.repo.getSources();
       const weights: Record<string, number> = {};
       let minTtl = 3600;
       let anyLive = false;
@@ -234,92 +175,64 @@ export class IocService {
       const scored = computeRiskScore(sourceResults, weights);
       const now = new Date().toISOString();
       const dataMode = anyLive ? 'LIVE' : 'MOCK';
+      const sourceResultsJson = JSON.stringify(sourceResults);
+      const scoreBreakdownJson = JSON.stringify(scored.scoreBreakdown);
 
-      const existing = this.db.get<IocRow>(
-        'SELECT * FROM iocs WHERE value = ? AND type = ?',
-        [norm.normalized, norm.type]
-      );
+      const existing = this.repo.findByValueAndType(norm.normalized, norm.type);
 
       if (existing) {
-        this.db.run(
-          `UPDATE iocs
-           SET defanged_value = ?, risk_score = ?, verdict = ?, confidence = ?, has_any_verdict = ?,
-               summary = ?, data_mode = ?, sources_responded = ?, sources_total = ?,
-               source_results_json = ?, score_breakdown_json = ?, last_seen = ?, updated_at = ?
-           WHERE id = ?`,
-          [
-            norm.defanged,
-            scored.riskScore,
-            scored.verdict,
-            scored.confidence,
-            scored.hasAnyVerdict ? 1 : 0,
-            scored.summary,
-            dataMode,
-            scored.sourcesResponded,
-            scored.sourcesTotal,
-            JSON.stringify(sourceResults),
-            JSON.stringify(scored.scoreBreakdown),
-            now,
-            now,
-            existing.id,
-          ]
-        );
+        this.repo.update(existing.id, {
+          defangedValue: norm.defanged,
+          riskScore: scored.riskScore,
+          verdict: scored.verdict,
+          confidence: scored.confidence,
+          hasAnyVerdict: scored.hasAnyVerdict,
+          summary: scored.summary,
+          dataMode,
+          sourcesResponded: scored.sourcesResponded,
+          sourcesTotal: scored.sourcesTotal,
+          sourceResultsJson,
+          scoreBreakdownJson,
+          now,
+        });
         iocId = existing.id;
 
         if (existing.risk_score !== scored.riskScore || existing.verdict !== scored.verdict) {
-          this.db.run(
-            `INSERT INTO ioc_score_snapshots (ioc_id, risk_score, verdict, sources_summary, breakdown_json, recorded_at)
-             VALUES (?, ?, ?, ?, ?, ?)`,
-            [
-              iocId,
-              scored.riskScore,
-              scored.verdict,
-              `${scored.sourcesResponded}/${scored.sourcesTotal} sources`,
-              JSON.stringify(scored.scoreBreakdown),
-              now,
-            ]
-          );
+          this.repo.insertScoreSnapshot({
+            iocId,
+            riskScore: scored.riskScore,
+            verdict: scored.verdict,
+            sourcesSummary: `${scored.sourcesResponded}/${scored.sourcesTotal} sources`,
+            breakdownJson: scoreBreakdownJson,
+            recordedAt: now,
+          });
         }
       } else {
-        const inserted = this.db.run(
-          `INSERT INTO iocs
-           (value, defanged_value, type, risk_score, verdict, confidence, has_any_verdict, summary, data_mode,
-            sources_responded, sources_total, source_results_json, score_breakdown_json, first_seen, last_seen, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          [
-            norm.normalized,
-            norm.defanged,
-            norm.type,
-            scored.riskScore,
-            scored.verdict,
-            scored.confidence,
-            scored.hasAnyVerdict ? 1 : 0,
-            scored.summary,
-            dataMode,
-            scored.sourcesResponded,
-            scored.sourcesTotal,
-            JSON.stringify(sourceResults),
-            JSON.stringify(scored.scoreBreakdown),
-            now,
-            now,
-            now,
-            now,
-          ]
-        );
-        iocId = inserted.lastInsertRowid;
+        iocId = this.repo.create({
+          value: norm.normalized,
+          defangedValue: norm.defanged,
+          type: norm.type,
+          riskScore: scored.riskScore,
+          verdict: scored.verdict,
+          confidence: scored.confidence,
+          hasAnyVerdict: scored.hasAnyVerdict,
+          summary: scored.summary,
+          dataMode,
+          sourcesResponded: scored.sourcesResponded,
+          sourcesTotal: scored.sourcesTotal,
+          sourceResultsJson,
+          scoreBreakdownJson,
+          now,
+        });
 
-        this.db.run(
-          `INSERT INTO ioc_score_snapshots (ioc_id, risk_score, verdict, sources_summary, breakdown_json, recorded_at)
-           VALUES (?, ?, ?, ?, ?, ?)`,
-          [
-            iocId,
-            scored.riskScore,
-            scored.verdict,
-            `${scored.sourcesResponded}/${scored.sourcesTotal} sources`,
-            JSON.stringify(scored.scoreBreakdown),
-            now,
-          ]
-        );
+        this.repo.insertScoreSnapshot({
+          iocId,
+          riskScore: scored.riskScore,
+          verdict: scored.verdict,
+          sourcesSummary: `${scored.sourcesResponded}/${scored.sourcesTotal} sources`,
+          breakdownJson: scoreBreakdownJson,
+          recordedAt: now,
+        });
       }
 
       // Only cache when we got healthy responses (avoid caching total outages for long)
@@ -330,20 +243,16 @@ export class IocService {
     const detail = this.getById(iocId!, options.userId, cacheHit);
 
     if (options.recordHistory !== false && options.userId) {
-      this.db.run(
-        `INSERT INTO lookup_history (user_id, ioc_id, query_value, ioc_type, verdict, risk_score, cache_hit, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-        [
-          options.userId,
-          detail.id,
-          norm.raw,
-          detail.type,
-          detail.verdict,
-          detail.riskScore,
-          cacheHit ? 1 : 0,
-          new Date().toISOString(),
-        ]
-      );
+      this.repo.recordLookupHistory({
+        userId: options.userId,
+        iocId: detail.id,
+        queryValue: norm.raw,
+        iocType: detail.type,
+        verdict: detail.verdict,
+        riskScore: detail.riskScore,
+        cacheHit,
+        createdAt: new Date().toISOString(),
+      });
     }
 
     // Mark cached flag on returned source results when serving from cache
@@ -355,86 +264,13 @@ export class IocService {
   }
 
   list(params: IocQueryParams) {
-    const where: string[] = ['1=1'];
-    const args: unknown[] = [];
-
-    if (params.q && params.q.trim()) {
-      const pattern = `%${params.q.trim().toLowerCase()}%`;
-      where.push('(LOWER(i.value) LIKE ? OR LOWER(i.defanged_value) LIKE ? OR LOWER(i.summary) LIKE ?)');
-      args.push(pattern, pattern, pattern);
-    }
-    if (params.type && ['IPV4', 'IPV6', 'DOMAIN', 'URL', 'MD5', 'SHA1', 'SHA256'].includes(params.type.toUpperCase())) {
-      where.push('i.type = ?');
-      args.push(params.type.toUpperCase());
-    }
-    if (params.verdict && ['MALICIOUS', 'SUSPICIOUS', 'BENIGN', 'UNKNOWN'].includes(params.verdict.toUpperCase())) {
-      where.push('i.verdict = ?');
-      args.push(params.verdict.toUpperCase());
-    }
-    if (params.tag && params.tag.trim()) {
-      where.push(
-        'EXISTS (SELECT 1 FROM ioc_tags it INNER JOIN tags t ON t.id = it.tag_id WHERE it.ioc_id = i.id AND LOWER(t.name) = ?)'
-      );
-      args.push(params.tag.trim().toLowerCase());
-    }
-    if (params.entityId && Number.isFinite(params.entityId)) {
-      where.push('EXISTS (SELECT 1 FROM ioc_relations r WHERE r.ioc_id = i.id AND r.entity_id = ?)');
-      args.push(params.entityId);
-    }
-    if (params.mitre && params.mitre.trim()) {
-      where.push('EXISTS (SELECT 1 FROM ioc_mitre im WHERE im.ioc_id = i.id AND UPPER(im.technique_id) = ?)');
-      args.push(params.mitre.trim().toUpperCase());
-    }
-    if (params.source && params.source.trim()) {
-      const srcPattern = `%"source":"${params.source.trim().toUpperCase().replace(/[^A-Z0-9_]/g, '')}"%`;
-      where.push('i.source_results_json LIKE ?');
-      args.push(srcPattern);
-    }
-    if (params.from && params.from.trim()) {
-      where.push('i.updated_at >= ?');
-      args.push(params.from.trim());
-    }
-    if (params.to && params.to.trim()) {
-      where.push('i.updated_at <= ?');
-      args.push(params.to.trim());
-    }
-
-    const whereSql = where.join(' AND ');
-    const orderBy = SORT_ALLOWLIST[params.sort ?? 'updated_desc'] ?? SORT_ALLOWLIST.updated_desc;
-
-    const totalRow = this.db.get<{ cnt: number }>(`SELECT COUNT(*) AS cnt FROM iocs i WHERE ${whereSql}`, args);
-    const total = totalRow?.cnt ?? 0;
-
-    const offset = (params.page - 1) * params.size;
-    const rows = this.db.all<IocRow>(
-      `SELECT i.* FROM iocs i WHERE ${whereSql} ORDER BY ${orderBy} LIMIT ? OFFSET ?`,
-      [...args, params.size, offset]
-    );
-
-    return buildPageResponse(
-      rows.map((r) => this.toSummary(r)),
-      params.page,
-      params.size,
-      total
-    );
+    const { rows, total } = this.repo.list(params);
+    return buildPageResponse(this.toSummaries(rows), params.page, params.size, total);
   }
 
   getScoreHistory(iocId: number) {
     this.ensureExists(iocId);
-    const rows = this.db.all<{
-      id: number;
-      risk_score: number | null;
-      verdict: string;
-      sources_summary: string;
-      breakdown_json: string;
-      recorded_at: string;
-    }>(
-      `SELECT id, risk_score, verdict, sources_summary, breakdown_json, recorded_at
-       FROM ioc_score_snapshots
-       WHERE ioc_id = ?
-       ORDER BY recorded_at ASC, id ASC`,
-      [iocId]
-    );
+    const rows = this.repo.getScoreHistory(iocId);
     return rows.map((r) => ({
       id: r.id,
       riskScore: r.risk_score === null ? null : Number(r.risk_score),
@@ -451,38 +287,33 @@ export class IocService {
     if (!name) {
       throw new AppError(400, 'INVALID_TAG', 'Tên tag không hợp lệ.');
     }
-    this.db.run('INSERT OR IGNORE INTO tags (name) VALUES (?)', [name]);
-    const tag = this.db.get<TagDto>('SELECT id, name FROM tags WHERE name = ?', [name]);
+    const tag = this.repo.ensureTag(name);
     if (tag) {
-      this.db.run('INSERT OR IGNORE INTO ioc_tags (ioc_id, tag_id) VALUES (?, ?)', [iocId, tag.id]);
+      this.repo.attachTag(iocId, tag.id);
     }
-    return this.getTags(iocId);
+    return this.repo.getTags(iocId);
   }
 
   removeTag(iocId: number, tagId: number): TagDto[] {
     this.ensureExists(iocId);
-    this.db.run('DELETE FROM ioc_tags WHERE ioc_id = ? AND tag_id = ?', [iocId, tagId]);
-    return this.getTags(iocId);
+    this.repo.detachTag(iocId, tagId);
+    return this.repo.getTags(iocId);
   }
 
   addMitre(iocId: number, techniqueId: string): MitreDto[] {
     this.ensureExists(iocId);
     const tid = (techniqueId || '').trim().toUpperCase();
-    const tech = this.db.get<MitreDto>('SELECT id FROM mitre_techniques WHERE id = ?', [tid]);
-    if (!tech) {
+    if (!this.repo.mitreExists(tid)) {
       throw new AppError(404, 'MITRE_NOT_FOUND', `Không tìm thấy kỹ thuật MITRE ATT&CK "${tid}".`);
     }
-    this.db.run('INSERT OR IGNORE INTO ioc_mitre (ioc_id, technique_id) VALUES (?, ?)', [iocId, tid]);
-    return this.getMitre(iocId);
+    this.repo.attachMitre(iocId, tid);
+    return this.repo.getMitre(iocId);
   }
 
   removeMitre(iocId: number, techniqueId: string): MitreDto[] {
     this.ensureExists(iocId);
-    this.db.run('DELETE FROM ioc_mitre WHERE ioc_id = ? AND technique_id = ?', [
-      iocId,
-      techniqueId.trim().toUpperCase(),
-    ]);
-    return this.getMitre(iocId);
+    this.repo.detachMitre(iocId, techniqueId.trim().toUpperCase());
+    return this.repo.getMitre(iocId);
   }
 
   addRelation(
@@ -493,8 +324,7 @@ export class IocService {
     source = 'Analyst'
   ): RelationDto[] {
     this.ensureExists(iocId);
-    const entity = this.db.get('SELECT id FROM entities WHERE id = ?', [entityId]);
-    if (!entity) {
+    if (!this.repo.entityExists(entityId)) {
       throw new AppError(404, 'ENTITY_NOT_FOUND', `Không tìm thấy thực thể #${entityId}.`);
     }
     const cleanType = (relationType || 'associated_with').trim().toLowerCase().slice(0, 40);
@@ -502,31 +332,40 @@ export class IocService {
       ? confidence.toUpperCase()
       : 'MEDIUM';
     const cleanSource = (source || 'Analyst').trim().slice(0, 60);
-    this.db.run(
-      `INSERT OR IGNORE INTO ioc_relations (ioc_id, entity_id, relation_type, confidence, source, created_at)
-       VALUES (?, ?, ?, ?, ?, ?)`,
-      [iocId, entityId, cleanType, cleanConf, cleanSource, new Date().toISOString()]
+    this.repo.attachRelation(
+      iocId,
+      entityId,
+      cleanType,
+      cleanConf,
+      cleanSource,
+      new Date().toISOString()
     );
-    return this.getRelations(iocId);
+    return this.repo.getRelations(iocId);
   }
 
   removeRelation(iocId: number, relId: number): RelationDto[] {
     this.ensureExists(iocId);
-    this.db.run('DELETE FROM ioc_relations WHERE ioc_id = ? AND id = ?', [iocId, relId]);
-    return this.getRelations(iocId);
+    this.repo.detachRelation(iocId, relId);
+    return this.repo.getRelations(iocId);
   }
 
   buildGraph(iocId: number, rawDepth: unknown, rawMaxNodes: unknown) {
-    const root = this.db.get<IocRow>('SELECT * FROM iocs WHERE id = ?', [iocId]);
+    const root = this.repo.findById(iocId);
     if (!root) {
       throw new AppError(404, 'IOC_NOT_FOUND', `Không tìm thấy IOC #${iocId}.`);
     }
 
     const parsedDepth = Number(rawDepth);
-    const appliedDepth = Math.max(1, Math.min(2, Number.isFinite(parsedDepth) ? Math.floor(parsedDepth) : 1));
+    const appliedDepth = Math.max(
+      1,
+      Math.min(2, Number.isFinite(parsedDepth) ? Math.floor(parsedDepth) : 1)
+    );
 
     const parsedMax = Number(rawMaxNodes);
-    const appliedMaxNodes = Math.max(10, Math.min(50, Number.isFinite(parsedMax) ? Math.floor(parsedMax) : 50));
+    const appliedMaxNodes = Math.max(
+      10,
+      Math.min(50, Number.isFinite(parsedMax) ? Math.floor(parsedMax) : 50)
+    );
 
     interface GraphNode {
       id: string;
@@ -577,52 +416,59 @@ export class IocService {
       iocId: root.id,
     });
 
-    const expandIoc = (currIocId: number, currentDepth: number) => {
-      const iocNodeId = `ioc:${currIocId}`;
-      const rels = this.getRelations(currIocId);
-      for (const r of rels) {
-        const entityNodeId = `entity:${r.entityId}`;
-        if (!addNode({ id: entityNodeId, label: r.entityName, type: r.entityType, entityId: r.entityId })) {
-          continue;
-        }
-        addEdge(iocNodeId, entityNodeId, r.relationType);
+    const rels = this.repo.getRelations(root.id);
+    const peerMap =
+      appliedDepth > 1 && rels.length > 0
+        ? this.repo.loadPeerIocsByEntityIds(
+            rels.map((r) => r.entityId),
+            root.id,
+            12
+          )
+        : new Map();
 
-        if (currentDepth < appliedDepth) {
-          const peerIocs = this.db.all<{
-            id: number;
-            defanged_value: string;
-            verdict: string;
-            risk_score: number | null;
-            relation_type: string;
-          }>(
-            `SELECT i.id, i.defanged_value, i.verdict, i.risk_score, r.relation_type
-             FROM ioc_relations r
-             INNER JOIN iocs i ON i.id = r.ioc_id
-             WHERE r.entity_id = ? AND i.id != ?
-             LIMIT 12`,
-            [r.entityId, currIocId]
-          );
-          for (const p of peerIocs) {
-            const pNodeId = `ioc:${p.id}`;
-            if (!addNode({ id: pNodeId, label: p.defanged_value, type: 'IOC', verdict: p.verdict, riskScore: p.risk_score, iocId: p.id })) {
-              break;
-            }
-            addEdge(entityNodeId, pNodeId, p.relation_type);
+    for (const r of rels) {
+      const entityNodeId = `entity:${r.entityId}`;
+      if (
+        !addNode({
+          id: entityNodeId,
+          label: r.entityName,
+          type: r.entityType,
+          entityId: r.entityId,
+        })
+      ) {
+        continue;
+      }
+      addEdge(rootNodeId, entityNodeId, r.relationType);
+
+      if (appliedDepth > 1) {
+        const peerIocs = peerMap.get(r.entityId) ?? [];
+        for (const p of peerIocs) {
+          const pNodeId = `ioc:${p.id}`;
+          if (
+            !addNode({
+              id: pNodeId,
+              label: p.defanged_value,
+              type: 'IOC',
+              verdict: p.verdict,
+              riskScore: p.risk_score,
+              iocId: p.id,
+            })
+          ) {
+            break;
           }
+          addEdge(entityNodeId, pNodeId, p.relation_type);
         }
       }
+    }
 
-      const mitres = this.getMitre(currIocId);
-      for (const m of mitres) {
-        const mNodeId = `mitre:${m.id}`;
-        if (!addNode({ id: mNodeId, label: `${m.id} ${m.name}`, type: 'MITRE', mitreId: m.id })) {
-          continue;
-        }
-        addEdge(iocNodeId, mNodeId, 'uses_technique');
+    const mitres = this.repo.getMitre(root.id);
+    for (const m of mitres) {
+      const mNodeId = `mitre:${m.id}`;
+      if (!addNode({ id: mNodeId, label: `${m.id} ${m.name}`, type: 'MITRE', mitreId: m.id })) {
+        continue;
       }
-    };
-
-    expandIoc(root.id, 1);
+      addEdge(rootNodeId, mNodeId, 'uses_technique');
+    }
 
     return {
       nodes: Array.from(nodes.values()),
@@ -634,7 +480,7 @@ export class IocService {
   }
 
   ensureExists(iocId: number): IocRow {
-    const row = this.db.get<IocRow>('SELECT * FROM iocs WHERE id = ?', [iocId]);
+    const row = this.repo.findById(iocId);
     if (!row) {
       throw new AppError(404, 'IOC_NOT_FOUND', `Không tìm thấy IOC #${iocId}.`);
     }

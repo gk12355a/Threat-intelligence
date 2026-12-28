@@ -1,4 +1,5 @@
 import { IocType } from '../security/iocNormalizer';
+import { AppError } from '../utils/errors';
 
 export type RuleFormat = 'sigma' | 'yara' | 'snort';
 
@@ -8,6 +9,26 @@ export interface RuleTargetIoc {
   type: IocType;
   verdict: string;
   riskScore: number | null;
+}
+
+export interface RuleGenerationContext {
+  title: string;
+  safeSlug: string;
+  dateStr: string;
+  iocs: RuleTargetIoc[];
+  mitreIds: string[];
+}
+
+export interface RuleGenerationResult {
+  type: string;
+  filename: string;
+  content: string;
+  warning: string;
+}
+
+export interface RuleFormatStrategy {
+  readonly format: string;
+  generate(context: RuleGenerationContext): RuleGenerationResult;
 }
 
 export const RULE_SAMPLE_WARNING =
@@ -25,22 +46,17 @@ function escapeSnortString(val: string): string {
   return val.replace(/[;"\\]/g, '').slice(0, 180);
 }
 
-export function generateDetectionRule(
-  format: RuleFormat,
-  title: string,
-  iocs: RuleTargetIoc[],
-  mitreIds: string[] = []
-): { type: RuleFormat; filename: string; content: string; warning: string } {
-  const safeSlug = sanitizeIdentifier(title.toLowerCase());
-  const dateStr = new Date().toISOString().slice(0, 10).replace(/-/g, '/');
-  const ips = iocs.filter((i) => i.type === 'IPV4' || i.type === 'IPV6').map((i) => i.value);
-  const domains = iocs.filter((i) => i.type === 'DOMAIN').map((i) => i.value);
-  const urls = iocs.filter((i) => i.type === 'URL').map((i) => i.value);
-  const hashes = iocs
-    .filter((i) => i.type === 'MD5' || i.type === 'SHA1' || i.type === 'SHA256')
-    .map((i) => i.value);
+export class SigmaRuleStrategy implements RuleFormatStrategy {
+  public readonly format = 'sigma';
 
-  if (format === 'sigma') {
+  generate({ title, safeSlug, dateStr, iocs, mitreIds }: RuleGenerationContext): RuleGenerationResult {
+    const ips = iocs.filter((i) => i.type === 'IPV4' || i.type === 'IPV6').map((i) => i.value);
+    const domains = iocs.filter((i) => i.type === 'DOMAIN').map((i) => i.value);
+    const urls = iocs.filter((i) => i.type === 'URL').map((i) => i.value);
+    const hashes = iocs
+      .filter((i) => i.type === 'MD5' || i.type === 'SHA1' || i.type === 'SHA256')
+      .map((i) => i.value);
+
     const lines: string[] = [
       `# ${RULE_SAMPLE_WARNING}`,
       `title: SentinelCTI - ${title}`,
@@ -94,15 +110,20 @@ export function generateDetectionRule(
     lines.push(`level: high`);
     lines.push(`falsepositives:`);
     lines.push(`  - Shared CDN / NAT gateways (review before blocking)`);
+
     return {
-      type: 'sigma',
+      type: this.format,
       filename: `sentinelcti_${safeSlug}.yml`,
       content: lines.join('\n') + '\n',
       warning: RULE_SAMPLE_WARNING,
     };
   }
+}
 
-  if (format === 'yara') {
+export class YaraRuleStrategy implements RuleFormatStrategy {
+  public readonly format = 'yara';
+
+  generate({ title, safeSlug, dateStr, iocs, mitreIds }: RuleGenerationContext): RuleGenerationResult {
     const ruleName = `SentinelCTI_${safeSlug}`;
     const stringLines: string[] = [];
     let idx = 1;
@@ -129,45 +150,111 @@ export function generateDetectionRule(
       `}`,
       '',
     ].join('\n');
+
     return {
-      type: 'yara',
+      type: this.format,
       filename: `sentinelcti_${safeSlug}.yar`,
       content,
       warning: RULE_SAMPLE_WARNING,
     };
   }
+}
 
-  // Snort / Suricata rules
-  const sidBase = 9000001;
-  const ruleLines: string[] = [`# ${RULE_SAMPLE_WARNING}`];
-  let offset = 0;
-  for (const ioc of iocs) {
-    const sid = sidBase + offset++;
-    if (ioc.type === 'IPV4' || ioc.type === 'IPV6') {
-      ruleLines.push(
-        `alert ip any any -> ${ioc.value} any (msg:"SentinelCTI Match IP ${escapeSnortString(ioc.defangedValue)}"; sid:${sid}; rev:1;)`
-      );
-    } else if (ioc.type === 'DOMAIN') {
-      ruleLines.push(
-        `alert dns any any -> any 53 (msg:"SentinelCTI Match Domain ${escapeSnortString(ioc.defangedValue)}"; dns.query; content:"${escapeSnortString(ioc.value)}"; nocase; sid:${sid}; rev:1;)`
-      );
-    } else if (ioc.type === 'URL') {
-      ruleLines.push(
-        `alert http any any -> any any (msg:"SentinelCTI Match URL ${escapeSnortString(ioc.defangedValue)}"; http.uri; content:"${escapeSnortString(ioc.value.replace(/^https?:\/\/[^/]+/i, '') || ioc.value)}"; nocase; sid:${sid}; rev:1;)`
-      );
-    } else {
-      ruleLines.push(
-        `# Hash IOC (${ioc.type}) ${ioc.value} — enforce via EDR/YARA/file-store instead of packet signature`
-      );
+export class SnortRuleStrategy implements RuleFormatStrategy {
+  public readonly format = 'snort';
+
+  generate({ safeSlug, iocs }: RuleGenerationContext): RuleGenerationResult {
+    const sidBase = 9000001;
+    const ruleLines: string[] = [`# ${RULE_SAMPLE_WARNING}`];
+    let offset = 0;
+    for (const ioc of iocs) {
+      const sid = sidBase + offset++;
+      if (ioc.type === 'IPV4' || ioc.type === 'IPV6') {
+        ruleLines.push(
+          `alert ip any any -> ${ioc.value} any (msg:"SentinelCTI Match IP ${escapeSnortString(ioc.defangedValue)}"; sid:${sid}; rev:1;)`
+        );
+      } else if (ioc.type === 'DOMAIN') {
+        ruleLines.push(
+          `alert dns any any -> any 53 (msg:"SentinelCTI Match Domain ${escapeSnortString(ioc.defangedValue)}"; dns.query; content:"${escapeSnortString(ioc.value)}"; nocase; sid:${sid}; rev:1;)`
+        );
+      } else if (ioc.type === 'URL') {
+        ruleLines.push(
+          `alert http any any -> any any (msg:"SentinelCTI Match URL ${escapeSnortString(ioc.defangedValue)}"; http.uri; content:"${escapeSnortString(ioc.value.replace(/^https?:\/\/[^/]+/i, '') || ioc.value)}"; nocase; sid:${sid}; rev:1;)`
+        );
+      } else {
+        ruleLines.push(
+          `# Hash IOC (${ioc.type}) ${ioc.value} — enforce via EDR/YARA/file-store instead of packet signature`
+        );
+      }
     }
+    if (iocs.length === 0) {
+      ruleLines.push(`# No IOCs available for rule generation`);
+    }
+
+    return {
+      type: this.format,
+      filename: `sentinelcti_${safeSlug}.rules`,
+      content: ruleLines.join('\n') + '\n',
+      warning: RULE_SAMPLE_WARNING,
+    };
   }
-  if (iocs.length === 0) {
-    ruleLines.push(`# No IOCs available for rule generation`);
+}
+
+export class RuleGeneratorRegistry {
+  private readonly strategies = new Map<string, RuleFormatStrategy>();
+
+  register(strategy: RuleFormatStrategy): this {
+    this.strategies.set(strategy.format.trim().toLowerCase(), strategy);
+    return this;
   }
-  return {
-    type: 'snort',
-    filename: `sentinelcti_${safeSlug}.rules`,
-    content: ruleLines.join('\n') + '\n',
-    warning: RULE_SAMPLE_WARNING,
-  };
+
+  get(format: string): RuleFormatStrategy {
+    const key = format.trim().toLowerCase();
+    const strategy = this.strategies.get(key);
+    if (!strategy) {
+      const supported = this.listFormats().join('|');
+      throw new AppError(400, 'INVALID_RULE_TYPE', `Chỉ hỗ trợ type=${supported}.`);
+    }
+    return strategy;
+  }
+
+  listFormats(): string[] {
+    return Array.from(this.strategies.keys());
+  }
+
+  generate(
+    format: string,
+    title: string,
+    iocs: RuleTargetIoc[],
+    mitreIds: string[] = []
+  ): RuleGenerationResult {
+    const strategy = this.get(format);
+    const context: RuleGenerationContext = {
+      title,
+      safeSlug: sanitizeIdentifier(title.toLowerCase()),
+      dateStr: new Date().toISOString().slice(0, 10).replace(/-/g, '/'),
+      iocs,
+      mitreIds,
+    };
+    return strategy.generate(context);
+  }
+}
+
+export function createDefaultRuleGeneratorRegistry(): RuleGeneratorRegistry {
+  return new RuleGeneratorRegistry()
+    .register(new SigmaRuleStrategy())
+    .register(new YaraRuleStrategy())
+    .register(new SnortRuleStrategy());
+}
+
+export const defaultRuleGeneratorRegistry = createDefaultRuleGeneratorRegistry();
+
+export function generateDetectionRule(
+  format: RuleFormat,
+  title: string,
+  iocs: RuleTargetIoc[],
+  mitreIds: string[] = []
+): { type: RuleFormat; filename: string; content: string; warning: string } {
+  const result = defaultRuleGeneratorRegistry.generate(format, title, iocs, mitreIds);
+  return result as { type: RuleFormat; filename: string; content: string; warning: string };
 }
