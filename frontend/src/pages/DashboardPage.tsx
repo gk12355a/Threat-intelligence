@@ -444,14 +444,14 @@ export const DashboardPage: React.FC = () => {
           </Link>
         </div>
         <div className="overflow-x-auto">
-          <table className="w-full">
+          <table className="w-full table-fixed min-w-[680px]">
             <thead>
               <tr>
-                <th className="soc-th">Giá trị (Defanged)</th>
-                <th className="soc-th">Loại</th>
-                <th className="soc-th">Phán quyết</th>
-                <th className="soc-th">Điểm rủi ro</th>
-                <th className="soc-th">Cập nhật</th>
+                <th className="soc-th w-[38%]">Giá trị (Defanged)</th>
+                <th className="soc-th w-[12%]">Loại</th>
+                <th className="soc-th w-[20%]">Phán quyết</th>
+                <th className="soc-th w-[14%]">Điểm rủi ro</th>
+                <th className="soc-th w-[16%]">Cập nhật</th>
               </tr>
             </thead>
             <tbody>
@@ -468,7 +468,7 @@ export const DashboardPage: React.FC = () => {
                     onClick={() => navigate(`/iocs/${ioc.id}`)}
                     className="hover:bg-slate-800/40 cursor-pointer transition"
                   >
-                    <td className="soc-td font-mono text-xs text-cyan-200 max-w-md truncate">
+                    <td className="soc-td font-mono text-xs text-cyan-200 truncate" title={ioc.defangedValue || ioc.value}>
                       {ioc.defangedValue || ioc.value}
                     </td>
                     <td className="soc-td">
@@ -477,7 +477,7 @@ export const DashboardPage: React.FC = () => {
                     <td className="soc-td">
                       <VerdictBadge verdict={ioc.verdict} />
                     </td>
-                    <td className="soc-td font-mono font-semibold text-white">
+                    <td className="soc-td font-mono font-semibold text-white whitespace-nowrap">
                       {ioc.riskScore !== null && ioc.riskScore !== undefined ? `${ioc.riskScore}/100` : 'N/A'}
                     </td>
                     <td className="soc-td text-xs text-slate-400 whitespace-nowrap">

@@ -365,6 +365,15 @@ describe('SentinelCTI Backend — Security & Functional Test Suite', () => {
     const privItem = r.json.items.find((i: any) => i.value === '10.0.0.5');
     assert.ok(privItem);
     assert.equal(privItem.isPrivate, true);
+    const urlItem = r.json.items.find((i: any) => i.type === 'URL');
+    assert.ok(urlItem, 'Expected defanged URL to be extracted intact as type URL');
+    assert.equal(urlItem.value, 'https://phish-bank.example.test/login');
+    assert.equal(urlItem.defanged, 'hxxps://phish-bank[.]example[.]test/login');
+
+    const dash = await req('/api/dashboard/summary?days=7', { token: analystToken });
+    assert.equal(dash.status, 200);
+    assert.ok(Array.isArray(dash.json.typeDistribution) && dash.json.typeDistribution.length > 0);
+    assert.ok(dash.json.typeDistribution.every((d: any) => typeof d.count === 'number' && d.count > 0));
 
     const tooBig = await req('/api/iocs/extract', {
       method: 'POST',

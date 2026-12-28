@@ -147,7 +147,7 @@ export function createDashboardRouter(
           activeFeeds,
         },
         verdictDistribution: Object.entries(verdictMap).map(([verdict, count]) => ({ verdict, count })),
-        typeDistribution: typeRows,
+        typeDistribution: typeRows.map((r) => ({ type: r.type, name: r.type, count: Number(r.cnt) })),
         trendSeries: trendRows.map((r) => ({
           day: r.day,
           date: r.day,

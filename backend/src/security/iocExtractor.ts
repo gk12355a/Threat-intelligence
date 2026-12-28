@@ -12,7 +12,8 @@ export interface ExtractedIoc {
 }
 
 // Flat, linear regexes without nested quantifiers (safe against catastrophic backtracking)
-const URL_RE = /\b(?:hxxps?|https?):\/\/[^\s<>"'`)\]]+/gi;
+// Allows defanged tokens ([.], [:], [at], (.)) inside URLs without splitting at ']'.
+const URL_RE = /\b(?:hxxps?|https?):\/\/(?:[^\s<>"'`()\[\]]|\[\.\]|\[:\]|\[at\]|\(\.\))+/gi;
 const HASH_RE = /\b[a-f0-9]{64}\b|\b[a-f0-9]{40}\b|\b[a-f0-9]{32}\b/gi;
 const IPV4_RE = /\b\d{1,3}(?:\[\.\]|\(\.\)|\.)\d{1,3}(?:\[\.\]|\(\.\)|\.)\d{1,3}(?:\[\.\]|\(\.\)|\.)\d{1,3}\b/g;
 const IPV6_RE = /(?:^|[\s([<"'])(?:[0-9a-f]{1,4}:){2,7}[0-9a-f]{0,4}|(?:^|[\s([<"'])::(?:[0-9a-f]{1,4}(?::[0-9a-f]{1,4})*|ffff:\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}|1)/gi;

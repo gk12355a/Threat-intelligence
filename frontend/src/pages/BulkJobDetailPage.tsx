@@ -146,11 +146,13 @@ export const BulkJobDetailPage: React.FC = () => {
               <RotateCcw className={`h-3.5 w-3.5 ${retrying ? 'animate-spin' : ''}`} />
               Thử lại dòng lỗi
             </button>
-            <button type="button" onClick={() => void handleExport()} className="soc-btn-primary text-xs">
-              <Download className="h-3.5 w-3.5" />
-              Tải CSV kết quả
+            <div className="inline-flex items-center gap-1.5">
+              <button type="button" onClick={() => void handleExport()} className="soc-btn-primary text-xs">
+                <Download className="h-3.5 w-3.5" />
+                Tải CSV kết quả
+              </button>
               <GlossaryTooltip termKey="CSV_INJECTION" />
-            </button>
+            </div>
           </div>
         </div>
 
