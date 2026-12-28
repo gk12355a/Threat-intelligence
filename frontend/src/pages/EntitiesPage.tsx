@@ -277,7 +277,9 @@ export const EntitiesPage: React.FC = () => {
                       <span className="text-slate-500 truncate max-w-[70%]">
                         {aliases.length > 0 ? `Aliases: ${aliases.join(', ')}` : 'Không có bí danh'}
                       </span>
-                      <span className="font-mono text-cyan-300">{ent.iocCount ?? 0} IOC</span>
+                      <span className="font-mono text-cyan-300">
+                        {(ent as typeof ent & { linkedIocCount?: number }).linkedIocCount ?? ent.iocCount ?? 0} IOC
+                      </span>
                     </div>
                   </div>
                 );
